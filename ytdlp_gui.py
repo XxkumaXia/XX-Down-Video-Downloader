@@ -4,6 +4,7 @@
 import base64
 import ctypes
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -16,17 +17,22 @@ import tempfile
 import threading
 import time
 import urllib.parse
-import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
 
 
 APP_TITLE = "XX Down"
-APP_VERSION = "1.6.1"  # 单一版本源：installer.iss / build_exe.py / CI 都从这里读
+APP_VERSION = "1.6.2"  # 单一版本源：installer.iss / build_exe.py / CI 都从这里读
+# 检查更新只维护这两个随包组件，并且只更新到这两个固定版本（与 CI 打包版本一致），
+# 不检查、也不会改动软件本体。
+YTDLP_TARGET = "2026.10.26"
+DENO_TARGET = "2.9.8"
+# 组件官方发布物的 SHA256（取自 GitHub release asset digest），下载后先校验再替换本地文件；
+# DENO 校验的是整个 zip 包。
+YTDLP_SHA256 = "f5389d3698ecde4ef06f4e6b1ce0294fe9ac1396228c8990b8d3416d6d177a7d"
+DENO_SHA256 = "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf"
 REPO_URL = "https://github.com/XxkumaXia/XX-Down-Video-Downloader"
-APP_REPO = "XxkumaXia/XX-Down-Video-Downloader"
-APP_ASSET = "XX-Down-v%s-setup-win-x64.exe"
 FONT_UI = ("Microsoft YaHei UI", 10)
 FONT_SMALL = ("Microsoft YaHei UI", 9)
 FONT_LOG = ("Consolas", 9)
@@ -210,6 +216,7 @@ DEFAULT_SETTINGS = {
     "wxchannels_auto_start": True,
     "wxchannels_keep_system_proxy": True,
     "wxchannels_existing_action": "skip",
+    "wxchannels_match_source": False,
 }
 
 
@@ -1304,6 +1311,69 @@ def get_latest_version(repo):
     return None
 
 
+def _norm_version(v):
+    """把 'deno 2.9.8' / 'v2026.10.26' 之类的输出归一成纯数字串，便于相等比较"""
+    m = re.findall(r"\d+(?:\.\d+)*", v or "")
+    return m[0] if m else ""
+
+
+def component_needs_update(local, target):
+    """固定版本制：本地版本缺失或与目标不一致即需要更新"""
+    return _norm_version(local) != _norm_version(target)
+
+
+def _download_file(url, dest, expect_sha256=None, log=None, tag="", open_url=urllib.request.urlopen):
+    """流式下载并边下边算 SHA256；校验不过直接报错，绝不落盘使用"""
+    def _log(msg):
+        if log:
+            try:
+                log(msg)
+            except Exception:
+                pass
+
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    h = hashlib.sha256()
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 yt-dlp-gui"})
+    try:
+        with open_url(req, timeout=180) as r:
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            with open(tmp, "wb") as f:
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    h.update(chunk)
+                    done += len(chunk)
+                    if total and log and done % (4 * 1024 * 1024) < 65536:
+                        _log("下载%s中 ... %d%%" % (tag, done * 100 // total))
+        digest = h.hexdigest()
+        if expect_sha256 and digest != expect_sha256.lower():
+            raise RuntimeError("%s 下载校验失败（SHA256 不匹配），已放弃替换" % (tag.strip() or "组件"))
+        shutil.move(str(tmp), str(dest))
+        return True, digest
+    except Exception as e:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False, str(e)
+
+
+def download_ytdlp(log=None):
+    """把 yt-dlp.exe 更新到 YTDLP_TARGET 指定的固定版本（官方 release 直链 + SHA256 校验）"""
+    url = "https://github.com/yt-dlp/yt-dlp/releases/download/%s/yt-dlp.exe" % YTDLP_TARGET
+    found = find_ytdlp()
+    dest = Path(found) if os.path.isabs(found) and Path(found).exists() else app_dir() / "yt-dlp.exe"
+    if log:
+        log("正在下载 yt-dlp %s ..." % YTDLP_TARGET)
+    ok, info = _download_file(url, dest, YTDLP_SHA256, log=log, tag=" yt-dlp")
+    if ok and log:
+        log("✓ yt-dlp 已更新到 %s（SHA256 校验通过）" % YTDLP_TARGET)
+    return ok, info
+
+
 def get_local_ytdlp_version():
     try:
         out = subprocess.run([find_ytdlp(), "--version"], capture_output=True, text=True, timeout=30,
@@ -1328,111 +1398,28 @@ def get_local_deno_version():
         return None
 
 
-def compare_versions(local, latest):
-    """最新版 > 本地版 则返回 True（需要更新）"""
-    if not local or not latest:
-        return False
-
-    def nums(v):
-        return [int(x) for x in re.findall(r"\d+", v)][:4] or [0]
-
-    return nums(latest) > nums(local)
+def component_versions():
+    """(软件版本, yt-dlp 版本, deno 版本)，组件版本直接取自随包的二进制"""
+    return APP_VERSION, get_local_ytdlp_version(), get_local_deno_version()
 
 
-def fetch_release_asset():
-    """取最新 release 的安装包地址和 sha256；优先 GitHub API（拿 digest），失败时退回 releases/latest 的 302 重定向"""
-    api = "https://api.github.com/repos/%s/releases/latest" % APP_REPO
-    d = fetch_json(api, timeout=20)
-    if d:
-        latest = (d.get("tag_name") or "").lstrip("v")
-        asset_name = APP_ASSET % latest
-        for a in d.get("assets") or []:
-            if a.get("name") == asset_name:
-                digest = (a.get("digest") or "").replace("sha256:", "", 1).lower()
-                return {"url": a.get("browser_download_url"), "sha256": digest,
-                        "size": a.get("size", 0), "version": latest}, None
-    # GitHub API 限流时走 releases/latest 的 302 重定向
-    latest = get_release_version_fallback()
-    if not latest:
-        return None, "无法获取 GitHub Release 版本（请检查网络）"
-    url = "https://github.com/%s/releases/download/v%s/%s" % (APP_REPO, latest, APP_ASSET % latest)
-    return {"url": url, "sha256": "", "size": 0, "version": latest}, None
+def component_version_row():
+    """一行展示当前版本：XX Down / yt-dlp / deno"""
+    app_ver, yt_ver, deno_ver = component_versions()
+    return "XX Down %s · yt-dlp %s · deno %s" % (app_ver, yt_ver or "未知", deno_ver or "未知")
 
 
-def get_release_version_fallback():
-    """GitHub API 限流时，从 releases/latest 的 302 Location 读版本号"""
-    url = "https://github.com/%s/releases/latest" % APP_REPO
-    try:
-        class _NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                return None
-        op = urllib.request.build_opener(_NoRedirect)
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 ytdlp-gui"})
-        with op.open(req, timeout=20) as r:
-            loc = r.headers.get("Location") or ""
-        m = re.search(r"/releases/tag/v([^/?#]+)", loc)
-        return m.group(1) if m else None
-    except urllib.error.HTTPError as e:
-        loc = (e.headers or {}).get("Location") or ""
-        m = re.search(r"/releases/tag/v([^/?#]+)", loc)
-        return m.group(1) if m else None
-    except Exception:
-        return None
-
-
-def download_app_setup(asset, log=None):
-    """下载新版安装包到临时目录，并用 GitHub 返回的 sha256 校验"""
-    def out(msg):
-        if log:
-            try: log(msg)
-            except Exception: pass
-    dest = Path(tempfile.gettempdir()) / ("XX-Down-v%s-setup.exe" % asset["version"])
-    sha = asset.get("sha256") or ""
-    expected = asset.get("size") or 0
-    if dest.exists() and (not expected or dest.stat().st_size == expected):
-        out("安装包已存在，跳过下载")
-    else:
-        out("正在下载新版 XX Down %s ..." % asset["version"])
-        urls = [asset["url"], "https://ghfast.top/" + asset["url"], "https://gh-proxy.com/" + asset["url"]]
-        last_err = None
-        for url in urls:
-            try:
-                out("下载源：%s" % url.split("/")[2])
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 ytdlp-gui"})
-                with urllib.request.urlopen(req, timeout=600) as r, open(dest, "wb") as f:
-                    shutil.copyfileobj(r, f, 1024 * 1024)
-                last_err = None
-                break
-            except Exception as e:
-                last_err = e
-                out("下载失败（%s），换下一个源" % e)
-                dest.unlink(missing_ok=True)
-        if last_err is not None:
-            return False, "所有下载源均失败（最后错误：%s）" % last_err
-    if sha:
-        h = hashlib.sha256(dest.read_bytes()).hexdigest()
-        if h != sha:
-            dest.unlink(missing_ok=True)
-            return False, "安装包校验失败（sha256 不匹配）"
-    return True, str(dest)
-
-
-def run_app_updater(dest):
-    """静默安装（Inno Setup 支持 /VERYSILENT）"""
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.Popen([str(dest), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
-                            creationflags=flags, close_fds=True)
-    return proc.pid
-
-
+def pinned_component_row():
+    """一行展示检查更新所维护的固定组件版本"""
+    return "检查更新维护：yt-dlp %s · deno %s" % (YTDLP_TARGET, DENO_TARGET)
 
 
 def download_deno(version, log=None):
-    """下载最新版 deno 并替换本目录的 deno.exe"""
+    """把 deno.exe 更新到指定版本（官方 release 直链 + SHA256 校验）"""
     def out(msg):
         if log:
             try:
-                out(msg)
+                log(msg)
             except Exception:
                 pass
 
@@ -1442,19 +1429,9 @@ def download_deno(version, log=None):
     tmp_dir = app_dir() / ".deno_tmp"
     try:
         out("正在下载 deno %s ..." % version)
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 yt-dlp-gui"})
-        with urllib.request.urlopen(req, timeout=180) as r:
-            total = int(r.headers.get("Content-Length") or 0)
-            done = 0
-            with open(tmp_zip, "wb") as f:
-                while True:
-                    chunk = r.read(65536)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    done += len(chunk)
-                    if total and log and done % (2 * 1024 * 1024) < 65536:
-                        out("下载中 ... %d%%" % (done * 100 // total))
+        ok, info = _download_file(url, tmp_zip, DENO_SHA256, log=log, tag=" deno")
+        if not ok:
+            raise RuntimeError(info)
         out("下载完成，正在解压 ...")
         tmp_dir.mkdir(exist_ok=True)
         with zipfile.ZipFile(tmp_zip) as z:
@@ -1491,6 +1468,11 @@ def download_deno(version, log=None):
 # 引擎源码与说明：https://github.com/ltaoo/wx_channels_download
 # =============================================================================
 
+WXCHANNELS_MIN_VERSION = 261123
+WXCHANNELS_RELEASE_SHA256 = {
+    "windows_x86_64": "f8cdaefafa43f660d5af8609be6fef0ecad097bc353b3c2fd8682113058fb47d",
+    "windows_arm64": "0c0d0942ec522249f626ec90f1dbb866217f580debdc02452b0f04ff63c6d694",
+}
 WXCHANNELS_REPO = "ltaoo/wx_channels_download"
 WXCHANNELS_ENGINE_DIRNAME = "wxchannels_engine"
 WXCHANNELS_ENGINE_EXE = "wx_video_download.exe"
@@ -1562,20 +1544,38 @@ def wxchannels_api_call(path, method="GET", body=None, timeout=15, base=None):
     return payload, None
 
 
+def wxchannels_version_supported(version):
+    release = str(version).strip().removeprefix("v")
+    return bool(re.fullmatch(r"[0-9]{6}", release)) and int(release) >= WXCHANNELS_MIN_VERSION
+
+
+def wxchannels_service_status(timeout=2):
+    data, err = wxchannels_api_call("/api/status", timeout=timeout)
+    if err or not isinstance(data, dict) or not data.get("version"):
+        return None, err or "2022 端口返回的不是视频号引擎状态"
+    if not wxchannels_version_supported(data["version"]):
+        return data, "正在运行旧版视频号服务，请先停止并更新引擎"
+    for name, label, port in (("api", "API", WXCHANNELS_API_PORT),
+                              ("proxy", "代理", WXCHANNELS_PROXY_PORT)):
+        service = data.get(name) or {}
+        if (not isinstance(service, dict) or service.get("status") != "running" or not service.get("listening")
+                or service.get("addr") != "%s:%d" % (WXCHANNELS_API_HOST, port)):
+            return data, "视频号%s服务未就绪（端口 %d）" % (label, port)
+    return data, None
+
+
 def wxchannels_api_alive(timeout=3) -> bool:
-    data, err = wxchannels_api_call(
-        "/api/v1/download_task/list?page=1&page_size=1", timeout=timeout)
-    return err is None and isinstance(data, dict)
+    return wxchannels_service_status(timeout)[1] is None
 
 
-def wxchannels_engine_version():
-    exe = wxchannels_engine_exe()
+def wxchannels_engine_version(exe=None):
+    exe = exe or wxchannels_engine_exe()
     if not exe.exists():
         return None
     try:
         out = subprocess.run(
             [str(exe), "version"], capture_output=True, text=True, timeout=30,
-            cwd=str(wxchannels_engine_dir()),
+            cwd=str(exe.parent), encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         lines = (out or "").strip().splitlines()
         return lines[0].strip() if lines else None
@@ -1590,75 +1590,82 @@ def _wxchannels_asset_suffix() -> str:
     return "windows_x86_64"
 
 
-def install_wxchannels_engine(log=None):
-    """从 GitHub 下载并解压视频号引擎到本目录（首次使用与更新都走这里）"""
-    def out(msg):
+def _wxchannels_lock():
+    # GUI 与命令行可能同时操作同一套引擎文件和系统代理。
+    lock = QtCore.QLockFile(str(app_dir() / ".wxchannels.lock"))
+    lock.setStaleLockTime(0)
+    return lock
+
+
+def install_wxchannels_engine(log=None, *, upgrade=True):
+    lock = _wxchannels_lock()
+    if not lock.tryLock(0):
+        return False, "视频号服务正在操作中，请稍后重试"
+    try:
+        if _wxchannels_port_open(WXCHANNELS_API_PORT):
+            return False, "请先停止视频号服务再更新引擎（端口 2022 正在使用）"
+        suffix = _wxchannels_asset_suffix()
+        snapshot = wxchannels_capture_system_proxy() or {}
+        if snapshot.get("ProxyEnable") and "=" not in snapshot.get("ProxyServer", ""):
+            proxy = _wxchannels_upstream(snapshot)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"https": proxy}))
+        else:
+            opener = urllib.request.build_opener()
+        latest = str(WXCHANNELS_MIN_VERSION)
+        if upgrade:
+            # GitHub 的正式版跳转可直接取得 tag，常规安装无需占用 API 配额。
+            req = urllib.request.Request("https://github.com/%s/releases/latest" % WXCHANNELS_REPO,
+                                         method="HEAD", headers={"User-Agent": "XX-Down"})
+            with opener.open(req, timeout=20) as response:
+                latest = urllib.parse.urlsplit(response.url).path.rsplit("/", 1)[-1].removeprefix("v")
+            if not latest.isdigit() or not wxchannels_version_supported(latest):
+                return False, "GitHub 返回的视频号引擎版本不兼容"
+        name = "wx_video_download_v%s_%s.zip" % (latest, suffix)
+        if int(latest) == WXCHANNELS_MIN_VERSION:
+            digest = WXCHANNELS_RELEASE_SHA256[suffix]
+        else:
+            api = "https://api.github.com/repos/%s/releases/tags/v%s" % (WXCHANNELS_REPO, latest)
+            with opener.open(api, timeout=20) as response:
+                release = json.load(response)
+            asset = next((a for a in release["assets"] if a["name"] == name), None)
+            digest = ((asset or {}).get("digest") or "").removeprefix("sha256:")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                return False, "GitHub 未提供 %s 或对应的 SHA256 校验值" % name
+        url = "https://github.com/%s/releases/download/v%s/%s" % (WXCHANNELS_REPO, latest, name)
         if log:
-            try:
-                log(msg)
-            except Exception:
-                pass
-
-    latest = get_latest_version(WXCHANNELS_REPO)
-    if not latest:
-        return False, "无法获取视频号引擎最新版本（请检查网络）"
-    suffix = _wxchannels_asset_suffix()
-    names = [
-        "wx_video_download_v%s_%s.zip" % (latest, suffix),
-        "wx_video_download_safe_v%s_%s.zip" % (latest, suffix),
-    ]
-    dest_dir = wxchannels_engine_dir()
-    tmp_zip = app_dir() / "wxchannels_engine_update.zip"
-    tmp_dir = app_dir() / ".wxchannels_engine_tmp"
-    last_err = None
-    for name in names:
-        url = "https://github.com/%s/releases/download/v%s/%s" % (
-            WXCHANNELS_REPO, latest, name)
-        try:
-            out("正在下载视频号引擎 %s ..." % latest)
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "Mozilla/5.0 ytdlp-gui"})
-            with urllib.request.urlopen(req, timeout=300) as r, open(tmp_zip, "wb") as f:
-                shutil.copyfileobj(r, f, 1024 * 256)
-            out("下载完成，正在解压 ...")
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(tmp_zip) as z:
-                z.extractall(tmp_dir)
-            entry = None
-            for root, _dirs, files in os.walk(tmp_dir):
-                if WXCHANNELS_ENGINE_EXE in files:
-                    entry = Path(root) / WXCHANNELS_ENGINE_EXE
-                    break
-            if entry is None:
-                raise RuntimeError("压缩包里没有 %s" % WXCHANNELS_ENGINE_EXE)
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            for item in entry.parent.iterdir():
-                target = dest_dir / item.name
-                if item.is_dir():
-                    shutil.copytree(item, target, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(item, target)
-            out("✓ 视频号引擎已就绪（%s）" % latest)
-            return True, latest
-        except Exception as e:
-            last_err = e
-            out("尝试 %s 失败：%s" % (name, e))
-        finally:
-            try:
-                tmp_zip.unlink(missing_ok=True)
-            except Exception:
-                pass
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-    return False, "视频号引擎下载失败：%s" % last_err
+            log("正在下载视频号引擎 %s ..." % latest)
+        dest = wxchannels_engine_dir()
+        dest.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest) as tmp:
+            archive = Path(tmp) / name
+            ok, info = _download_file(url, archive, digest, log=log, tag="视频号引擎",
+                                      open_url=opener.open)
+            if not ok:
+                return False, "视频号引擎下载失败：%s" % info
+            with zipfile.ZipFile(archive) as z:
+                exe = Path(z.extract(WXCHANNELS_ENGINE_EXE, tmp))
+                license_file = Path(z.extract("LICENSE", tmp))
+            if wxchannels_engine_version(exe) != latest:
+                return False, "视频号引擎版本验证失败，请重新安装"
+            license_file.replace(dest / "LICENSE")
+            exe.replace(wxchannels_engine_exe())
+        return True, latest
+    except (OSError, ValueError, KeyError, http.client.HTTPException, zipfile.BadZipFile) as exc:
+        return False, "安装视频号引擎失败：%s" % exc
+    finally:
+        lock.unlock()
 
 
-def ensure_wxchannels_engine(log=None):
-    """确保引擎已安装（未安装则自动下载）"""
-    if wxchannels_engine_installed():
+def ensure_wxchannels_engine(log=None, allow_install=True):
+    version = wxchannels_engine_version()
+    if wxchannels_version_supported(version):
         return True, None
-    ok, msg = install_wxchannels_engine(log=log)
-    return ok, (None if ok else msg)
+    reason = "版本过旧（%s）" % version if version else "未安装或无法读取版本"
+    if not allow_install:
+        return False, "视频号引擎%s，请先安装或更新至 v%d 及以上" % (reason, WXCHANNELS_MIN_VERSION)
+    if log:
+        log("视频号引擎%s，正在更新 ..." % reason)
+    return install_wxchannels_engine(log=log, upgrade=False)
 
 
 def wxchannels_engine_config_path() -> Path:
@@ -1668,8 +1675,6 @@ def wxchannels_engine_config_path() -> Path:
 WXCHANNELS_PROXY_REGS = (
     ("ProxyEnable", "dword"),
     ("ProxyServer", "sz"),
-    ("ProxyOverride", "sz"),
-    ("AutoConfigURL", "sz"),
 )
 
 
@@ -1683,31 +1688,31 @@ def _winreg():
 
 
 def wxchannels_capture_system_proxy():
-    """读取当前系统代理设置，供引擎退出后还原。
-
-    引擎停止时用的是 DisableProxyIfMatches，它会直接把 ProxyEnable 置 0，
-    也就是把用户自己的代理一起关掉（例如用户的 127.0.0.1:7897）。
-    所以本程序必须自己备份、自己还原。
-    """
+    """保留原有手动代理，兼容旧版的全局代理备份。"""
     if os.name != "nt":
         return None
     winreg = _winreg()
     snap = {}
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _wxchannels_reg_path()) as key:
-            for name, _kind in WXCHANNELS_PROXY_REGS:
+            for name in ("ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL"):
                 try:
                     snap[name] = winreg.QueryValueEx(key, name)[0]
                 except FileNotFoundError:
                     pass
     except OSError:
         return None
-    return snap or None
+    import win32inet
+    auto_detect, pac, _, _ = win32inet.WinHttpGetIEProxyConfigForCurrentUser()
+    snap["AutoDetect"] = bool(auto_detect)
+    if pac:
+        snap["AutoConfigURL"] = pac
+    return snap
 
 
 def wxchannels_restore_system_proxy(snapshot) -> bool:
     """把系统代理还原成快照内容，并通知系统刷新。"""
-    if os.name != "nt" or not snapshot:
+    if os.name != "nt" or snapshot is None:
         return False
     winreg = _winreg()
     kinds = {"dword": winreg.REG_DWORD, "sz": winreg.REG_SZ}
@@ -1716,6 +1721,10 @@ def wxchannels_restore_system_proxy(snapshot) -> bool:
                             winreg.KEY_SET_VALUE) as key:
             for name, kind in WXCHANNELS_PROXY_REGS:
                 if name not in snapshot:
+                    try:
+                        winreg.DeleteValue(key, name)
+                    except FileNotFoundError:
+                        pass
                     continue
                 value = snapshot[name]
                 if kind == "dword":
@@ -1741,7 +1750,7 @@ def wxchannels_system_proxy_matches(snapshot) -> bool:
     current = wxchannels_capture_system_proxy()
     if current is None or snapshot is None:
         return current == snapshot
-    for name, _kind in WXCHANNELS_PROXY_REGS:
+    for name in ("ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL", "AutoDetect"):
         left = current.get(name)
         right = snapshot.get(name)
         if name == "ProxyEnable":
@@ -1759,22 +1768,11 @@ def wxchannels_proxy_backup_path() -> Path:
     return wxchannels_engine_dir() / WXCHANNELS_PROXY_BACKUP_NAME
 
 
-def wxchannels_save_proxy_backup() -> bool:
-    """启动引擎前备份系统代理。
-
-    只在没有备份文件时写入，保证保存的一定是用户原始设置（而不是被引擎改过的值）。
-    """
-    if os.name != "nt":
-        return False
+def wxchannels_save_proxy_backup(snapshot):
     path = wxchannels_proxy_backup_path()
-    if path.exists():
-        return True
-    snapshot = wxchannels_capture_system_proxy()
-    if snapshot is None:
-        return False
-    wxchannels_engine_dir().mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-    return True
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
 
 
 def wxchannels_load_proxy_backup():
@@ -1782,8 +1780,9 @@ def wxchannels_load_proxy_backup():
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        return snapshot if isinstance(snapshot, dict) else None
+    except (OSError, ValueError):
         return None
 
 
@@ -1794,48 +1793,178 @@ def wxchannels_discard_proxy_backup():
         pass
 
 
+def _wxchannels_proxy_addr():
+    return "%s:%d" % (WXCHANNELS_API_HOST, WXCHANNELS_PROXY_PORT)
+
+
+def _wxchannels_set_pac(url, snapshot):
+    """WinINet 同时更新 LAN 连接标志和脚本地址，保留手动代理及其例外列表。"""
+    from ctypes import wintypes
+    import win32inetcon as inet
+
+    class Value(ctypes.Union):
+        _fields_ = [("flags", wintypes.DWORD), ("text", wintypes.LPWSTR), ("time", wintypes.FILETIME)]
+
+    class Option(ctypes.Structure):
+        _fields_ = [("option", wintypes.DWORD), ("value", Value)]
+
+    class Options(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("connection", wintypes.LPWSTR),
+                    ("count", wintypes.DWORD), ("error", wintypes.DWORD), ("items", ctypes.POINTER(Option))]
+
+    flags = inet.PROXY_TYPE_DIRECT
+    if snapshot.get("ProxyEnable"):
+        flags |= inet.PROXY_TYPE_PROXY
+    if snapshot.get("AutoDetect"):
+        flags |= inet.PROXY_TYPE_AUTO_DETECT
+    if url:
+        flags |= inet.PROXY_TYPE_AUTO_PROXY_URL
+    options = (Option * 2)(Option(inet.INTERNET_PER_CONN_FLAGS, Value(flags=flags)),
+                           Option(inet.INTERNET_PER_CONN_AUTOCONFIG_URL, Value(text=url or "")))
+    settings = Options(ctypes.sizeof(Options), None, len(options), 0, options)
+    wininet = ctypes.WinDLL("wininet", use_last_error=True)
+    if not wininet.InternetSetOptionW(None, inet.INTERNET_OPTION_PER_CONNECTION_OPTION,
+                                      ctypes.byref(settings), settings.size):
+        raise ctypes.WinError(ctypes.get_last_error())
+    for option in (inet.INTERNET_OPTION_SETTINGS_CHANGED, inet.INTERNET_OPTION_REFRESH):
+        wininet.InternetSetOptionW(None, option, None, 0)
+
+
+def _wxchannels_pac_script(snapshot, upstream):
+    normal = "PROXY " + urllib.parse.urlsplit(upstream).netloc if upstream else "DIRECT"
+    bypass = [item.strip().lower() for item in snapshot.get("ProxyOverride", "").split(";") if item.strip()]
+    return '''function FindProxyForURL(url, host) {
+    host = host.toLowerCase();
+    if (host === "channels.weixin.qq.com" || host === "res.wx.qq.com") return %s;
+    if (host === "localhost" || host === "::1" || host === "[::1]" || shExpMatch(host, "127.*")) return "DIRECT";
+    var bypass = %s;
+    for (var i = 0; i < bypass.length; i++) {
+        if (bypass[i] === "<local>" ? isPlainHostName(host) : shExpMatch(host, bypass[i])) return "DIRECT";
+    }
+    return %s;
+}''' % (json.dumps("PROXY " + _wxchannels_proxy_addr()), json.dumps(bypass), json.dumps(normal))
+
+
+def _wxchannels_serve_pac(engine_pid):
+    # 独立于 GUI 和 CLI，只在对应引擎进程存活期间提供这一份脚本。
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import win32api, win32con, win32event
+
+    engine = win32api.OpenProcess(win32con.SYNCHRONIZE, False, engine_pid)
+    script = sys.stdin.buffer.read()
+
+    class PacHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/xxdown.pac":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ns-proxy-autoconfig")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(script)))
+            self.end_headers()
+            self.wfile.write(script)
+
+    with HTTPServer((WXCHANNELS_API_HOST, 0), PacHandler) as server:
+        server.timeout = 0.5
+        print(f"http://{WXCHANNELS_API_HOST}:{server.server_port}/xxdown.pac", flush=True)
+        while win32event.WaitForSingleObject(engine, 0) == win32event.WAIT_TIMEOUT:
+            server.handle_request()
+    wxchannels_recover_system_proxy()
+
+
+def _wxchannels_enable_split_proxy(process, snapshot, upstream):
+    import win32inet
+    script = _wxchannels_pac_script(snapshot, upstream)
+    helper = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--wx-pac", str(process.pid)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              creationflags=_wxchannels_no_window_flag())
+    with helper.stdin, helper.stdout:
+        helper.stdin.write(script.encode("ascii"))
+        helper.stdin.close()
+        pac = helper.stdout.readline().decode("ascii").strip()
+    if not pac:
+        raise RuntimeError("视频号分流脚本服务启动失败")
+    session = win32inet.WinHttpOpen("XX Down", 1, None, None, 0)
+    try:
+        for host, expected in (("channels.weixin.qq.com", _wxchannels_proxy_addr()),
+                               ("github.com", urllib.parse.urlsplit(upstream).netloc or None),
+                               ("127.0.0.1", None)):
+            _, proxy, _ = win32inet.WinHttpGetProxyForUrl(session, f"https://{host}/", (2, 0, pac, None, 0, False))
+            if proxy != expected:
+                raise RuntimeError("视频号分流规则验证失败：" + host)
+    except win32inet.error as exc:
+        raise RuntimeError("Windows 无法加载视频号分流脚本：%s" % exc) from exc
+    if not wxchannels_system_proxy_matches(snapshot):
+        raise RuntimeError("启动期间系统代理已改变，请重新启动视频号服务")
+    wxchannels_save_proxy_backup({**snapshot, "ManagedPAC": pac})
+    _wxchannels_set_pac(pac, snapshot)
+    if not wxchannels_system_proxy_matches({**snapshot, "AutoConfigURL": pac}):
+        raise RuntimeError("Windows 未应用视频号分流设置")
+
+
 def wxchannels_restore_proxy_from_backup() -> bool:
-    """把系统代理还原成备份内容（引擎无论怎么退出都能救回网络）。"""
     snapshot = wxchannels_load_proxy_backup()
-    if snapshot is None:
+    current = wxchannels_capture_system_proxy()
+    if snapshot is None or current is None:
         return False
-    ok = wxchannels_restore_system_proxy(snapshot)
-    if ok or wxchannels_system_proxy_matches(snapshot):
+    if snapshot.get("ManagedPAC"):
+        if current.get("AutoConfigURL") == snapshot["ManagedPAC"]:
+            try:
+                _wxchannels_set_pac(snapshot.get("AutoConfigURL"), current)
+            except OSError:
+                return False
+            restored = wxchannels_capture_system_proxy()
+            if restored is None or restored.get("AutoConfigURL") != snapshot.get("AutoConfigURL"):
+                return False
         wxchannels_discard_proxy_backup()
         return True
-    return False
+    # 保留运行期间用户手动切换到的其他代理地址。
+    # 引擎先写 ProxyEnable 再写 ProxyServer，第二步失败时也要撤销第一步。
+    partial = (current.get("ProxyServer") == snapshot.get("ProxyServer")
+               and current.get("ProxyEnable") == 1 and not snapshot.get("ProxyEnable"))
+    if current.get("ProxyServer") == _wxchannels_proxy_addr() or partial:
+        if not wxchannels_restore_system_proxy(snapshot) or not wxchannels_system_proxy_matches(snapshot):
+            return False
+    wxchannels_discard_proxy_backup()
+    return True
 
 
 def wxchannels_recover_system_proxy(log=None) -> bool:
-    """崩溃恢复：有备份、且引擎没在跑时，把系统代理还原回去。
-
-    引擎正常模式不会写 pid 文件，进程被强杀时代理会残留指向 127.0.0.1:2023，
-    此时整机网络都会断。启动时调用本函数即可自愈。
-    """
-    def out(msg):
+    lock = _wxchannels_lock()
+    if not lock.tryLock(0):
+        return False
+    try:
+        if not wxchannels_proxy_backup_path().exists() or wxchannels_api_alive(timeout=1):
+            return False
+        ok = wxchannels_restore_proxy_from_backup()
         if log:
-            try:
-                log(msg)
-            except Exception:
-                pass
-
-    if not wxchannels_load_proxy_backup():
-        return False
-    if wxchannels_api_alive(timeout=2):
-        return False
-    out("检测到上次视频号服务退出时未还原系统代理，正在还原 ...")
-    ok = wxchannels_restore_proxy_from_backup()
-    out("✓ 系统代理已还原" if ok else "✗ 系统代理还原失败，请在系统设置里检查代理")
-    return ok
+            log("✓ 已处理上次退出时的代理备份" if ok else "✗ 系统代理还原失败，请检查代理设置")
+        return ok
+    finally:
+        lock.unlock()
 
 
-def write_wxchannels_engine_config(download_dir: str, keep_system_proxy: bool = True):
-    """生成引擎配置。
+def _wxchannels_upstream(snapshot):
+    if not snapshot.get("ProxyEnable"):
+        return ""
+    server = snapshot.get("ProxyServer", "").strip()
+    if "=" in server:
+        mapping = dict(part.split("=", 1) for part in server.lower().split(";") if "=" in part)
+        if mapping.get("http") != mapping.get("https"):
+            raise ValueError("当前 HTTP 和 HTTPS 使用不同代理，请取消勾选临时接管并手动配置转发")
+        server = mapping.get("https", "")
+    url = urllib.parse.urlsplit(server if "://" in server else "http://" + server)
+    if (url.scheme != "http" or not url.hostname or not url.port or url.username is not None
+            or url.path or url.query or url.fragment):
+        raise ValueError("当前系统代理无法作为上游，请取消勾选临时接管并手动配置转发")
+    if url.hostname in ("127.0.0.1", "localhost", "::1") and url.port in (WXCHANNELS_PROXY_PORT, WXCHANNELS_API_PORT):
+        raise ValueError("系统代理已指向视频号服务，请先恢复原代理以避免循环转发")
+    return url.geturl()
 
-    键名使用引擎自己序列化时的全小写形式，避免大小写歧义；
-    同时不写 inject.globalScript / download.hooksScript，免得引擎报脚本缺失。
-    proxy.system 决定引擎启动时是否接管系统代理；代理的备份与还原由本程序负责。
-    """
+
+def write_wxchannels_engine_config(download_dir: str, upstream=""):
+    # 引擎先独立启动，待 API、代理监听及 HTTPS 验证通过后再启用系统代理。
     cfg = (
         "# 由 XX Down 自动生成，请勿手工修改（会被覆盖）\n"
         "download:\n"
@@ -1850,7 +1979,8 @@ def write_wxchannels_engine_config(download_dir: str, keep_system_proxy: bool = 
         "    enabled: false\n"
         "proxy:\n"
         "    enabled: true\n"
-        "    system: %s\n"
+        "    system: false\n"
+        "    upstreamProxy: %s\n"
         "    hostname: 127.0.0.1\n"
         "    port: %d\n"
         "    skipinstallrootcert: false\n"
@@ -1858,9 +1988,9 @@ def write_wxchannels_engine_config(download_dir: str, keep_system_proxy: bool = 
         "    download:\n"
         "        defaulthighest: true\n"
         "        cover: false\n"
-    ) % (download_dir.replace("\\", "/"),
+    ) % (json.dumps(download_dir, ensure_ascii=False),
          WXCHANNELS_API_PORT,
-         "true" if keep_system_proxy else "false",
+         json.dumps(upstream),
          WXCHANNELS_PROXY_PORT)
     wxchannels_engine_dir().mkdir(parents=True, exist_ok=True)
     wxchannels_engine_config_path().write_text(cfg, encoding="utf-8")
@@ -1899,134 +2029,195 @@ def _wxchannels_no_window_flag():
     return subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def wxchannels_engine_running_pids():
-    """列出所有在跑的视频号引擎进程号（引擎自身不带可用的 pid 文件）。"""
-    if os.name != "nt":
-        return []
+def _wxchannels_port_open(port):
     try:
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq %s" % WXCHANNELS_ENGINE_EXE, "/FO", "CSV", "/NH"],
-            capture_output=True, timeout=20,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-    except Exception:
-        return []
-    pids = []
-    for line in (out or b"").decode("utf-8", "replace").splitlines():
-        line = line.strip()
-        if not line.startswith('"'):
-            continue
-        parts = [c.strip().strip('"') for c in line.split('","')]
-        if len(parts) < 2:
-            continue
-        try:
-            pids.append(int(parts[1]))
-        except ValueError:
-            continue
-    return pids
+        with socket.create_connection((WXCHANNELS_API_HOST, port), timeout=0.35):
+            return True
+    except OSError:
+        return False
 
 
-def start_wxchannels_engine(download_dir: str, keep_system_proxy: bool = True, log=None):
-    """启动视频号引擎。
+def _wxchannels_check_https():
+    # 显式指定 CONNECT 代理，避免系统代理例外规则绕过本次检测。
+    conn = http.client.HTTPSConnection(WXCHANNELS_API_HOST, WXCHANNELS_PROXY_PORT, timeout=10)
+    try:
+        conn.set_tunnel("channels.weixin.qq.com", 443)
+        conn.request("GET", "/")
+        response = conn.getresponse()
+        if not (200 <= response.status < 400) or not response.read(1):
+            raise RuntimeError("视频号首页响应异常（HTTP %d）" % response.status)
+    except (OSError, http.client.HTTPException) as exc:
+        raise RuntimeError("视频号 HTTPS 连接失败，请检查网络、上游代理及证书：%s" % exc) from exc
+    finally:
+        conn.close()
 
-    以引擎的“正常模式”（根命令）启动：它会安装根证书、启动本地 API，并在
-    proxy.system 为 true 时接管系统代理以拦截视频号页面。
 
-    代理的备份/还原由本程序负责：引擎退出时只做 DisableProxyIfMatches，
-    会把用户自己的代理一起关掉，所以不能依赖它还原。
-    """
-    def out(msg):
+def _wxchannels_pid_path():
+    return wxchannels_engine_dir() / "xxdown-service.pid"
+
+
+def _wxchannels_wait_ready(process, log_path, cancel):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if cancel and cancel.is_set():
+            raise RuntimeError("启动已取消")
+        if process.poll() is not None:
+            detail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-600:]
+            raise RuntimeError("视频号引擎启动时退出：%s" % (detail or process.returncode))
+        if _wxchannels_port_open(WXCHANNELS_API_PORT):
+            data, err = wxchannels_service_status()
+            if not err:
+                return
+            if data and not wxchannels_version_supported(data["version"]):
+                raise RuntimeError(err)
+        time.sleep(0.35)
+    raise RuntimeError("视频号服务启动超时，请检查证书授权和端口 2022、2023")
+
+
+def _wxchannels_watch(process, log):
+    process.wait()
+    lock = _wxchannels_lock()
+    if not lock.tryLock(5000):
+        return
+    try:
+        pid_path = _wxchannels_pid_path()
+        if not pid_path.exists() or pid_path.read_text().strip() != str(process.pid):
+            return
+        pid_path.unlink()
+        restored = not wxchannels_proxy_backup_path().exists() or wxchannels_restore_proxy_from_backup()
         if log:
+            log("视频号引擎意外退出（退出码 %s）" % process.returncode)
+            if not restored:
+                log("✗ 系统代理还原失败，请检查系统设置")
+    finally:
+        lock.unlock()
+
+
+def start_wxchannels_engine(download_dir: str, keep_system_proxy: bool = True, log=None,
+                            allow_install=True, cancel=None):
+    if _wxchannels_port_open(WXCHANNELS_API_PORT):
+        lock = _wxchannels_lock()
+        if not lock.tryLock(0):
+            return False, "视频号服务正在操作中，请稍后重试"
+        try:
+            _, err = wxchannels_service_status()
+            return (False, err) if err else (True, "already")
+        finally:
+            lock.unlock()
+    ok, err = ensure_wxchannels_engine(log=log, allow_install=allow_install)
+    if not ok:
+        return False, err
+    lock = _wxchannels_lock()
+    if not lock.tryLock(0):
+        return False, "视频号服务正在操作中，请稍后重试"
+    process = None
+    try:
+        if cancel and cancel.is_set():
+            return False, "启动已取消"
+        for port in (WXCHANNELS_API_PORT, WXCHANNELS_PROXY_PORT):
+            if _wxchannels_port_open(port):
+                return False, "视频号服务端口 %d 已被占用" % port
+        if wxchannels_proxy_backup_path().exists() and not wxchannels_restore_proxy_from_backup():
+            return False, "无法恢复上次的系统代理备份，请先检查代理设置"
+        snapshot = wxchannels_capture_system_proxy() if keep_system_proxy else {}
+        if snapshot is None:
+            return False, "无法读取系统代理设置"
+        if snapshot.get("AutoConfigURL"):
+            return False, "系统已配置其他自动代理脚本，请关闭自动分流并在现有脚本中配置视频号域名"
+        upstream = _wxchannels_upstream(snapshot)
+        if log:
+            log("正在启动视频号引擎，检查服务和微信连接 ...")
+            if upstream:
+                log("已将原系统代理设为视频号引擎的上游，请保持原代理运行")
+        write_wxchannels_engine_config(download_dir, upstream)
+        directory = wxchannels_engine_dir()
+        args = [str(wxchannels_engine_exe()), "--workdir", str(directory),
+                "--config", str(wxchannels_engine_config_path())]
+        log_path = directory / "startup-error.log"
+        with log_path.open("wb") as errors:
+            process = subprocess.Popen(args, cwd=str(directory), env=_wxchannels_child_env(),
+                                       creationflags=_wxchannels_no_window_flag(),
+                                       stdout=subprocess.DEVNULL, stderr=errors, stdin=subprocess.DEVNULL)
+        _wxchannels_pid_path().write_text(str(process.pid))
+        _wxchannels_wait_ready(process, log_path, cancel)
+        if keep_system_proxy:
+            _wxchannels_check_https()
+            if cancel and cancel.is_set():
+                raise RuntimeError("启动已取消")
+            _wxchannels_enable_split_proxy(process, snapshot, upstream)
+            if log:
+                log("已启用视频号域名分流，其他网站沿用原网络设置")
+        if process.poll() is not None or (cancel and cancel.is_set()):
+            raise RuntimeError("视频号引擎已退出或启动被取消")
+        threading.Thread(target=_wxchannels_watch, args=(process, log), daemon=True).start()
+        return True, None
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        message = "启动视频号服务失败：%s" % exc
+        if wxchannels_proxy_backup_path().exists() and not wxchannels_restore_proxy_from_backup():
+            message += "，系统代理还原失败，请检查系统设置"
+        if process is not None:
             try:
-                log(msg)
-            except Exception:
-                pass
+                process.kill()
+                process.wait(timeout=5)
+                _wxchannels_pid_path().unlink(missing_ok=True)
+            except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                message += "，清理服务失败：%s" % cleanup_error
+        return False, message
+    finally:
+        lock.unlock()
 
-    if not wxchannels_engine_installed():
-        return False, "视频号引擎尚未安装"
-    if wxchannels_api_alive(timeout=2):
-        return True, "already"
 
-    # 引擎自带的 pid 文件在中文 Windows 上会被误判为“进程仍在运行”，导致服务再也起不来。
+def _wxchannels_terminate(pid):
+    # GUI 与 CLI 可交叉启停。验证进程路径，并用同一句柄结束进程，避免 PID 复用误杀。
+    import _winapi
     try:
-        (wxchannels_engine_dir() / "wx_video_download.pid").unlink(missing_ok=True)
-    except Exception:
-        pass
-
-    if keep_system_proxy and not wxchannels_save_proxy_backup():
-        return False, "无法备份当前系统代理设置"
-
-    write_wxchannels_engine_config(download_dir, keep_system_proxy=keep_system_proxy)
-
-    exe = wxchannels_engine_exe()
-    args = [str(exe), "--workdir", str(wxchannels_engine_dir()),
-            "--config", str(wxchannels_engine_config_path())]
-    if keep_system_proxy:
-        out("正在启动视频号服务（会接管系统代理，如弹出系统授权提示请选择“是”）...")
-    else:
-        out("正在启动视频号服务（不接管系统代理）...")
+        handle = _winapi.OpenProcess(0x1000 | 0x0001 | 0x100000, False, pid)
+    except OSError as exc:
+        if exc.winerror == 87:  # 进程已经退出
+            return
+        raise
     try:
-        subprocess.Popen(args, cwd=str(wxchannels_engine_dir()),
-                         creationflags=_wxchannels_no_window_flag(),
-                         env=_wxchannels_child_env(),
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         stdin=subprocess.DEVNULL)
-    except Exception as e:
-        return False, "启动视频号服务失败：%s" % e
-
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        if wxchannels_api_alive(timeout=2):
-            return True, None
-        time.sleep(1)
-    return False, "视频号服务启动超时（可能未授权系统代理）"
+        path = ctypes.create_unicode_buffer(32768)
+        size = ctypes.c_ulong(len(path))
+        if not ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                ctypes.c_void_p(handle), 0, path, ctypes.byref(size)):
+            raise ctypes.WinError()
+        if Path(path.value).resolve() != wxchannels_engine_exe().resolve():
+            return
+        _winapi.TerminateProcess(handle, 0)
+        if _winapi.WaitForSingleObject(handle, 5000) != 0:
+            raise OSError("等待视频号引擎退出超时")
+    finally:
+        _winapi.CloseHandle(handle)
 
 
 def stop_wxchannels_engine(log=None):
-    """停止视频号引擎，并还原系统代理。
-
-    不能调用引擎的 `server stop`：正常模式没有 pid 文件，stop 找不到进程。
-    这里直接结束引擎进程，再用启动前的备份还原系统代理。
-    """
-    def out(msg):
+    lock = _wxchannels_lock()
+    if not lock.tryLock(1500):
         if log:
-            try:
-                log(msg)
-            except Exception:
-                pass
-
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    killed = []
-    for pid in wxchannels_engine_running_pids():
-        try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                           capture_output=True, timeout=30, creationflags=flags)
-        except Exception:
-            pass
-        killed.append(pid)
-    for pid in wxchannels_engine_running_pids():
-        try:
-            subprocess.run(["taskkill", "/F", "/T", "/IM", WXCHANNELS_ENGINE_EXE],
-                           capture_output=True, timeout=30, creationflags=flags)
-        except Exception:
-            pass
-        break
-
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        if not wxchannels_api_alive(timeout=2) and not wxchannels_engine_running_pids():
-            break
-        time.sleep(0.5)
-
-    stopped = not wxchannels_api_alive(timeout=2)
-    if wxchannels_load_proxy_backup():
-        out("正在还原系统代理 ...")
-        if wxchannels_restore_proxy_from_backup():
-            out("✓ 系统代理已还原")
-        else:
-            out("✗ 系统代理还原失败，请在系统设置里检查代理")
-    if not stopped:
-        out("✗ 视频号服务未能完全退出，建议在任务管理器里结束 %s" % WXCHANNELS_ENGINE_EXE)
-    return stopped
+            log("视频号服务正在操作中，请稍后重试")
+        return False
+    try:
+        pid_path = _wxchannels_pid_path()
+        if not pid_path.exists() and _wxchannels_port_open(WXCHANNELS_API_PORT):
+            if log:
+                log("该服务由其他程序或旧版引擎启动，请在原程序中停止")
+            return False
+        if wxchannels_proxy_backup_path().exists():
+            if not wxchannels_restore_proxy_from_backup():
+                raise OSError("系统代理还原失败，请检查系统设置")
+            if log:
+                log("✓ 已恢复系统代理设置")
+        if pid_path.exists():
+            _wxchannels_terminate(int(pid_path.read_text()))
+            pid_path.unlink(missing_ok=True)
+        return not _wxchannels_port_open(WXCHANNELS_API_PORT)
+    except (OSError, ValueError) as exc:
+        if log:
+            log("停止视频号服务失败：%s" % exc)
+        return False
+    finally:
+        lock.unlock()
 
 
 def wxchannels_list_tasks(page_size=50):
@@ -2071,23 +2262,22 @@ def wxchannels_fetch(url, log=None, timeout=180):
             except Exception:
                 pass
 
-    # 视频号分享链接只有两条可用路径：已连接视频号页面，或已配置 yuanbao.tencent.com Cookie。
-    # 两者都没有时引擎会直接拒绝，提前给出可操作的提示，避免用户干等超时。
+    parts = urllib.parse.urlsplit(url.strip())
     if is_wxchannels_url(url):
         page_ok, perr = wxchannels_channels_status()
         if perr:
             return None, perr
+        if not page_ok and parts.hostname == "weixin.qq.com":
+            page_ok, reason = wxchannels_sph_status()
+            if page_ok is None and reason:
+                return None, reason
         if not page_ok:
-            sph_ok, reason = wxchannels_sph_status()
-            if sph_ok:
-                pass
-            else:
-                return None, (
-                    "视频号链接暂时无法解析：请先点“启动服务”，再在微信 PC 端打开“视频号”，"
-                    "把视频号双击分离成独立窗口后播放任意视频（让引擎接管页面），"
-                    "然后回到本软件重试。"
-                    + ("（%s）" % reason if reason else ""))
+            return None, ("还未连接微信视频号。请关闭原视频号窗口，从微信侧栏重新打开视频号，"
+                          "双击分离窗口并播放一条视频，等状态显示“微信已连接”后重试。")
 
+    # 上游短链解析只接受 https://weixin.qq.com/sph/<id>，去掉分享时附加的跟踪参数。
+    if parts.hostname == "weixin.qq.com" and re.fullmatch(r"/sph/[a-zA-Z0-9_-]+/?", parts.path):
+        url = "https://weixin.qq.com" + parts.path.rstrip("/")
     job, err = wxchannels_api_call(
         "/api/scraper/fetch", method="POST", body={"url": url}, timeout=30)
     if err:
@@ -2120,19 +2310,84 @@ def wxchannels_fetch(url, log=None, timeout=180):
     return None, "解析超时（%d 秒）；视频号链接需要先打开微信视频号页面" % timeout
 
 
-def wxchannels_create_task(url, download_dir=None, filename=None, existing_action="skip", log=None):
-    """在引擎里创建下载任务，返回 (任务, 错误)。
+def _wxchannels_probe_video(url, key):
+    """通过引擎的本地播放接口读取 MP4 信息，支持索引位于文件末尾的视频。"""
+    query = urllib.parse.urlencode({"url": url, "key": key})
+    play = f"http://{WXCHANNELS_API_HOST}:{WXCHANNELS_API_PORT}/play?{query}"
+    probe = subprocess.run(
+        [str(app_dir() / "ffprobe.exe"), "-v", "error", "-protocol_whitelist", "http,tcp",
+         "-f", "mov", "-select_streams", "V:0", "-show_entries", "stream=width,height:format=size",
+         "-of", "json", "-i", play],
+        capture_output=True, timeout=20, env=dict(child_env(), NO_PROXY=WXCHANNELS_API_HOST),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # FFprobe 的错误输出包含完整播放地址，只向用户报告检测状态。
+    if probe.returncode:
+        raise ValueError("无法读取视频流")
+    info = json.loads(probe.stdout)
+    streams = info.get("streams") or []
+    if not streams:
+        raise ValueError("缺少视频轨道")
+    return streams[0].get("width"), streams[0].get("height"), int(info["format"]["size"])
 
-    必须走引擎自己的 scraper -> create 管线。原因有两个：
-    1. 视频号分享链接是页面地址而不是媒体直链，交给 create_by_url 会被当成普通文件下载，
-       报 "resource unique ID is required"；
-    2. 引擎 v260907 的 create_by_url 建资源时不写 UniqueID，直链下载路径本身就是坏的。
-    """
 
+def wxchannels_match_source(output, log=None):
+    """对比同一次解析返回的各档视频与微信标注的源文件规格。"""
+    preview = output.get("download_info") or {}
+    content = preview.get("Content") or {}
+    if content.get("type") != "video":
+        return None, "源文件检测需要视频号引擎返回单条视频信息"
+    variants = (preview.get("ContentDetail") or {}).get("variants") or []
+    source = next((v for v in variants if v.get("variant_key") == "default"), {})
+    expected = (source.get("width"), source.get("height"), source.get("size"))
+    if not all(isinstance(n, int) and n > 0 for n in expected):
+        return None, "微信未提供完整的源文件分辨率和大小，无法核实"
+    try:
+        key = json.loads(content.get("metadata") or "{}").get("key") or ""
+    except (ValueError, TypeError, AttributeError):
+        return None, "视频号播放信息格式异常"
+
+    def describe(width, height, size):
+        return f"{width}×{height}，{size / 1048576:.2f} MiB（{size:,} 字节）"
+
+    if log:
+        log("微信标注的源文件规格为 " + describe(*expected))
+    failures = []
+    for variant in variants:
+        spec = variant.get("spec")
+        if not spec or not variant.get("url"):
+            failures.append("规格或地址缺失")
+            continue
+        try:
+            actual = _wxchannels_probe_video(variant["url"], key)
+        except FileNotFoundError:
+            return None, "缺少 ffprobe.exe，无法核实视频规格"
+        except subprocess.TimeoutExpired:
+            failures.append(f"{spec} 检测超时")
+            continue
+        except (OSError, ValueError, TypeError, KeyError):
+            failures.append(f"{spec} 无法读取视频规格")
+            continue
+        if log:
+            log(f"  {spec} 实测 {describe(*actual)}")
+        if actual == expected:
+            return spec, None
+    if failures:
+        return None, "未能确认匹配的源文件。" + "，".join(failures)
+    return None, "微信本次提供的视频均与标注的源文件规格不符"
+
+
+def wxchannels_create_task(url, download_dir=None, filename=None, existing_action="skip", log=None,
+                           match_source=False):
+    """通过引擎解析分享页，再用返回的媒体信息创建视频号任务。"""
     output, err = wxchannels_fetch(url, log=log)
     if err:
         return None, err
     config = {"existing_action": existing_action}
+    if match_source:
+        spec, err = wxchannels_match_source(output, log)
+        if err:
+            return None, err
+        config["spec"] = spec
     if filename:
         config["filename"] = filename
     body = {"objects": [{
@@ -2155,6 +2410,10 @@ def wxchannels_create_task(url, download_dir=None, filename=None, existing_actio
     if item.get("code") not in (None, 0):
         return None, str(item.get("msg") or "创建视频号下载任务失败")
     task = item.get("data") or {}
+    if match_source and task.get("skipped"):
+        return None, "引擎跳过了同规格旧任务，旧文件未经本次核实。可将已存在任务设为 duplicate 另存。"
+    if not task.get("id"):
+        return None, "视频号引擎未返回下载任务编号"
     return task, None
 
 
@@ -2663,7 +2922,7 @@ class TitleBar(QtWidgets.QWidget):
         box = QtWidgets.QVBoxLayout()
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(0)
-        sub = QtWidgets.QLabel("全能视频下载")
+        sub = QtWidgets.QLabel("全能视频下载 · v%s" % APP_VERSION)
         sub.setStyleSheet("color:%s;font-size:11px;" % MUTED_2)
         box.addStretch(1)
         box.addWidget(sub)
@@ -3159,6 +3418,13 @@ class App:
         self.busy = False
         self._tail = []
         self._wx_started_by_us = False
+        self._wx_closing = threading.Event()
+        self._wx_start_lock = threading.Lock()
+        self._wx_status_timer = QtCore.QTimer(root)
+        self._wx_status_timer.setSingleShot(True)
+        self._wx_status_timer.timeout.connect(self._refresh_wx_status)
+        self._wx_status_seq = 0
+        QtWidgets.QApplication.instance().aboutToQuit.connect(self._wx_shutdown)
         self._wx_progress_win = None
 
         self._init_window()
@@ -3172,7 +3438,7 @@ class App:
 
     # ---------------- 窗口 ----------------
     def _init_window(self):
-        self.root.setWindowTitle(APP_TITLE)
+        self.root.setWindowTitle("%s v%s" % (APP_TITLE, APP_VERSION))
         self.root.setWindowIcon(app_icon())
         self.root.setWindowFlag(QtCore.Qt.FramelessWindowHint, True)
         self.root.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
@@ -3353,6 +3619,19 @@ class App:
         for name, btn in self.nav_buttons.items():
             btn.setChecked(name == key)
         self.stack.setCurrentWidget(self.pages[key])
+        if key == "about":
+            self._refresh_about_versions()
+        elif key == "wx":
+            self._refresh_wx_status()
+
+    def _refresh_about_versions(self):
+        """关于页的组件版本要跑两个子进程（yt-dlp --version / deno --version），放到后台读"""
+        def work():
+            app_ver, yt_ver, deno_ver = component_versions()
+            text = "XX Down v%s  ·  yt-dlp %s  ·  deno %s" % (
+                app_ver, yt_ver or "读取失败", deno_ver or "读取失败")
+            self.root.after(0, lambda: self.about_components.setText(text))
+        threading.Thread(target=work, daemon=True).start()
 
     def _build_statusbar(self):
         row = QtWidgets.QHBoxLayout()
@@ -3759,7 +4038,7 @@ class App:
         status_card = Card(radius=18, spacing=10)
         head = QtWidgets.QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
-        head.addWidget(SectionTitle("服务状态", "power", "视频号服务需接管系统代理才能拦截页面"))
+        head.addWidget(SectionTitle("服务状态", "power", "启动后可在这里确认微信是否已连接"))
         head.addStretch(1)
         self.wx_pill = Pill("未检测", "muted")
         head.addWidget(self.wx_pill)
@@ -3786,9 +4065,9 @@ class App:
         ctrl.add_layout(b2)
 
         opt = Card(radius=18, spacing=10)
-        opt.add(SectionTitle("下载设置", "check", "控制视频号服务的启动与代理行为"))
+        opt.add(SectionTitle("下载设置", "check", "适用于粘贴到 XX Down 的视频号链接"))
         self.wx_auto_var = _CheckVar(StyledCheck("下载视频号时自动启动视频号服务"))
-        self.wx_keep_proxy_var = _CheckVar(StyledCheck("保留系统代理（微信客户端需要走代理）"))
+        self.wx_keep_proxy_var = _CheckVar(StyledCheck("自动分流视频号域名（保留原代理）"))
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(18)
         row.addWidget(self.wx_auto_var.w)
@@ -3802,19 +4081,22 @@ class App:
         row2.addWidget(lab)
         self.wx_action_var = _ComboVar(StyledCombo(WXCHANNELS_EXISTING_ACTIONS, width=140))
         row2.addWidget(self.wx_action_var.w)
+        self.wx_match_source_var = _CheckVar(StyledCheck("仅下载与源文件分辨率和大小一致的视频"))
+        row2.addSpacing(10)
+        row2.addWidget(self.wx_match_source_var.w)
         row2.addStretch(1)
         opt.add_layout(row2)
-        tip = QtWidgets.QLabel("视频号链接示例：https://weixin.qq.com/sph/xxxxxxxx")
+        tip = QtWidgets.QLabel("关闭自动分流时，需将 channels.weixin.qq.com 和 res.wx.qq.com 转到 127.0.0.1:2023。")
         tip.setStyleSheet("color:%s;font-size:11px;" % MUTED_2)
         opt.add(tip)
 
         steps = Card(radius=18, spacing=8)
-        steps.add(SectionTitle("使用步骤", "info", "微信 4.1.x 起必须把视频号分离成独立窗口"))
+        steps.add(SectionTitle("使用步骤", "info", "先关闭已打开的视频号窗口，再启动服务"))
         for i, text in enumerate([
-            "点“安装 / 更新视频号引擎”，等待下载完成（仅首次需要）。",
-            "点“启动服务”，首次启动会安装根证书并接管系统代理，UAC 提示请选“是”。",
-            "打开微信电脑版 → 视频号，【双击把它分离成独立窗口】并播放任意视频。",
-            "把视频号分享链接粘贴到“下载”页，点“开始下载”。",
+            "点“启动服务”，首次使用或引擎过旧时会自动安装兼容版本。",
+            "默认通过 Windows 自动代理脚本分流视频号域名。首次启动可能提示安装证书。",
+            "从微信侧栏重新打开视频号，双击分离窗口并播放一条视频。",
+            "看到“微信已连接”后，把分享链接粘贴到“下载”页，点“开始下载”。",
         ], 1):
             row = QtWidgets.QHBoxLayout()
             row.setSpacing(10)
@@ -3859,6 +4141,27 @@ class App:
         sub.setAlignment(QtCore.Qt.AlignCenter)
         sub.setStyleSheet("color:%s;font-size:12px;" % MUTED)
         hero.add(sub)
+        ver_row = QtWidgets.QHBoxLayout()
+        ver_row.setContentsMargins(0, 2, 0, 0)
+        ver_row.setSpacing(0)
+        ver_row.addStretch(1)
+        ver = QtWidgets.QLabel("版本 v%s" % APP_VERSION)
+        ver.setStyleSheet(
+            "color:%s;font-size:12px;font-weight:600;background:%s;"
+            "border-radius:10px;padding:4px 14px;" % (ACCENT, ACCENT_SOFT))
+        ver_row.addWidget(ver)
+        ver_row.addStretch(1)
+        hero.add_layout(ver_row)
+        self.about_components = QtWidgets.QLabel("组件版本读取中 ...")
+        self.about_components.setAlignment(QtCore.Qt.AlignCenter)
+        self.about_components.setWordWrap(True)
+        self.about_components.setStyleSheet("color:%s;font-size:12px;" % MUTED)
+        hero.add(self.about_components)
+        pinned = QtWidgets.QLabel(pinned_component_row())
+        pinned.setAlignment(QtCore.Qt.AlignCenter)
+        pinned.setWordWrap(True)
+        pinned.setStyleSheet("color:%s;font-size:11px;" % MUTED_2)
+        hero.add(pinned)
         repo = QtWidgets.QLabel('开源项目地址：<a href="%s">%s</a>' % (REPO_URL, REPO_URL))
         repo.setAlignment(QtCore.Qt.AlignCenter)
         repo.setTextFormat(QtCore.Qt.RichText)
@@ -3869,6 +4172,7 @@ class App:
         info = Card(radius=18, spacing=10)
         info.add(SectionTitle("说明", "info", "核心能力与注意事项"))
         body = QtWidgets.QLabel(
+            "· 当前版本：XX Down v%s（检查更新只维护 yt-dlp / deno，不会改动软件本体）<br>" % APP_VERSION +
             "· 下载引擎：<a href=\"https://github.com/yt-dlp/yt-dlp\">yt-dlp</a>（可一键更新）<br>"
             "· 音视频合并 / 转换：<a href=\"https://ffmpeg.org\">ffmpeg</a><br>"
             "· 视频号能力：复用开源项目 "
@@ -3925,6 +4229,7 @@ class App:
         self.browser_var.set(s["browser"] if s["browser"] in BROWSERS else "Edge")
         self.wx_auto_var.set(bool(s.get("wxchannels_auto_start", True)))
         self.wx_keep_proxy_var.set(bool(s.get("wxchannels_keep_system_proxy", True)))
+        self.wx_match_source_var.set(bool(s.get("wxchannels_match_source")))
         self.wx_action_var.set(s.get("wxchannels_existing_action")
                                if s.get("wxchannels_existing_action") in WXCHANNELS_EXISTING_ACTIONS else "skip")
         self._update_cookie_ui()
@@ -3951,6 +4256,7 @@ class App:
         s["browser"] = self.browser_var.get()
         s["wxchannels_auto_start"] = bool(self.wx_auto_var.get())
         s["wxchannels_keep_system_proxy"] = bool(self.wx_keep_proxy_var.get())
+        s["wxchannels_match_source"] = bool(self.wx_match_source_var.get())
         s["wxchannels_existing_action"] = self.wx_action_var.get() or "skip"
 
     def _save_current_settings(self):
@@ -4336,52 +4642,74 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _refresh_wx_status(self):
+        if threading.current_thread() is not threading.main_thread():
+            self.root.after(0, self._refresh_wx_status)
+            return
+        self._wx_status_timer.stop()
+        self._wx_status_seq += 1
+        seq = self._wx_status_seq
+
         def work():
-            if not wxchannels_engine_installed():
-                state = "未安装（点“安装/更新视频号引擎”即可）"
-                tone = "muted"
-            else:
-                ver = wxchannels_engine_version() or "未知版本"
-                if wxchannels_api_alive():
-                    state = "运行中（引擎 %s）" % ver
-                    tone = "ok"
+            running = _wxchannels_port_open(WXCHANNELS_API_PORT)
+            if running:
+                data, err = wxchannels_service_status()
+                if err:
+                    state, tone = err, "warn"
                 else:
-                    state = "已安装未运行（引擎 %s）" % ver
-                    tone = "warn"
-            text = "视频号服务：" + state
-            self.root.after(0, lambda: self._set_wx_status(text, tone))
+                    connected, err = wxchannels_channels_status()
+                    state = err or ("微信已连接" if connected else "等待微信连接")
+                    state += "（引擎 %s）" % data["version"]
+                    tone = "ok" if connected else "waiting"
+                    if err:
+                        tone = "warn"
+            elif not wxchannels_engine_installed():
+                state, tone = "未安装，启动时自动安装", "muted"
+            else:
+                ver = wxchannels_engine_version()
+                state = "已停止" if wxchannels_version_supported(ver) else "启动时需更新"
+                state += "（引擎 %s）" % (ver or "未知版本")
+                tone = "warn"
+            self.root.after(0, self._set_wx_status, seq, state, tone, running)
         threading.Thread(target=work, daemon=True).start()
 
-    def _set_wx_status(self, text, tone="muted"):
-        self.wx_status_var.set(text)
-        self.side_status.setText(text)
+    def _set_wx_status(self, seq, state, tone, running):
+        if seq != self._wx_status_seq or self._wx_closing.is_set():
+            return
+        self.wx_status_var.set("视频号服务：" + state)
+        brief = "服务异常" if tone == "warn" and running else state.split("（")[0].split("，")[0]
+        self.side_status.setText("视频号：" + brief)
         colors = {"ok": ("#E8F7EF", "#1E9E63"), "warn": ("#FFF4E5", "#D98A00"),
-                  "muted": ("#F2F4F8", MUTED)}
-        bg, fg = colors.get(tone, colors["muted"])
-        self.wx_pill.setText({"ok": "运行中", "warn": "未运行"}.get(tone, "未检测"))
+                  "waiting": ("#FFF4E5", "#D98A00"), "muted": ("#F2F4F8", MUTED)}
+        bg, fg = colors[tone]
+        self.wx_pill.setText({"ok": "已连接", "waiting": "等待连接", "muted": "未安装",
+                              "warn": "异常" if running else "未运行"}[tone])
         self.wx_pill.setStyleSheet(
             "background:%s;color:%s;border-radius:10px;padding:3px 10px;font-size:11px;" % (bg, fg))
+        if running:
+            self._wx_status_timer.start(3000)
 
-    def _wx_prepare_service(self, auto_install=None):
-        auto_install = self.wx_auto_var.get() if auto_install is None else auto_install
-        if not wxchannels_engine_installed():
-            if not auto_install:
-                return False, "视频号引擎尚未安装，请先点“安装/更新视频号引擎”"
-            self.append_log("检测到未安装视频号引擎，开始自动下载 ...")
-            ok, ver = install_wxchannels_engine(log=self.append_log)
-            if not ok:
-                return False, ver
-        if wxchannels_api_alive():
-            return True, None
-        self.append_log("正在启动视频号服务 ...")
-        ok, err = start_wxchannels_engine(
-            self.settings["download_dir"],
-            keep_system_proxy=self.wx_keep_proxy_var.get(),
-            log=self.append_log)
-        if not ok:
-            return False, err
-        self._wx_started_by_us = True
-        return True, None
+    def _wx_prepare_service(self, manual=False):
+        if not manual and not self.settings["wxchannels_auto_start"] and not wxchannels_api_alive():
+            return False, "已关闭自动启动，请先在“视频号”页点击“启动服务”"
+        if not self._wx_start_lock.acquire(blocking=False):
+            return False, "视频号服务正在启动，请稍候"
+        try:
+            ok, err = start_wxchannels_engine(
+                self.settings["download_dir"], keep_system_proxy=self.settings["wxchannels_keep_system_proxy"],
+                log=self.append_log, cancel=self._wx_closing)
+            if ok and err != "already":
+                self._wx_started_by_us = True
+            return ok, err
+        finally:
+            self._wx_start_lock.release()
+
+    def _wx_shutdown(self):
+        self._wx_closing.set()
+        # 等待已启动的子进程完成取消及代理还原。安装包下载阶段尚未启动服务。
+        if self._wx_started_by_us or _wxchannels_pid_path().exists():
+            with self._wx_start_lock:
+                if self._wx_started_by_us:
+                    stop_wxchannels_engine()
 
     def on_wx_install(self):
         self.append_log("=" * 60)
@@ -4402,7 +4730,7 @@ class App:
         self.append_log("=" * 60)
 
         def work():
-            ok, err = self._wx_prepare_service()
+            ok, err = self._wx_prepare_service(manual=True)
             if ok:
                 self.append_log("✓ 视频号服务已就绪，地址 %s" % WXCHANNELS_PANEL_URL)
                 self.append_log("提示：请在微信中打开“视频号”，双击把视频号"
@@ -4417,7 +4745,8 @@ class App:
         def work():
             self.append_log("正在停止视频号服务 ...")
             ok = stop_wxchannels_engine(log=self.append_log)
-            self._wx_started_by_us = False
+            if ok:
+                self._wx_started_by_us = False
             self.append_log("✓ 视频号服务已停止" if ok else "✗ 视频号服务停止失败")
             self._refresh_wx_status()
         threading.Thread(target=work, daemon=True).start()
@@ -4437,13 +4766,14 @@ class App:
             if not ok:
                 self.append_log("✗ " + err)
                 return
-            tasks, lerr = wxchannels_list_tasks()
-            if lerr:
-                self.append_log("✗ " + lerr)
-                return
-            self.append_log("✓ 视频号服务可用，当前共有 %d 个下载任务" % len(tasks))
             for u in urls:
-                self.append_log("  视频号链接：%s" % u)
+                output, err = wxchannels_fetch(u, log=self.append_log)
+                if not err and self.settings["wxchannels_match_source"]:
+                    spec, err = wxchannels_match_source(output, self.append_log)
+                    if not err:
+                        self.append_log(f"✓ {spec} 与标注的源文件规格一致")
+                        continue
+                self.append_log("✗ %s：%s" % (u, err) if err else "✓ 视频号链接解析成功：%s" % u)
         finally:
             self._refresh_wx_status()
             self.set_busy(False)
@@ -4457,14 +4787,18 @@ class App:
                 self.append_log("✗ " + err)
                 self.root.after(0, lambda: messagebox.showerror("视频号下载", err, self.root))
                 return
-            action = self.wx_action_var.get() or "skip"
+            action = self.settings["wxchannels_existing_action"]
             created = 0
             for u in urls:
                 task, terr = wxchannels_create_task(
                     u, download_dir=self.settings["download_dir"],
-                    existing_action=action, log=self.append_log)
+                    existing_action=action, log=self.append_log,
+                    match_source=self.settings["wxchannels_match_source"])
                 if terr:
                     self.append_log("✗ %s：%s" % (u, terr))
+                    continue
+                if task.get("skipped"):
+                    self.append_log("已跳过重复的视频号任务（任务号 %s）" % task["id"])
                     continue
                 created += 1
                 name = task.get("name") or "视频号视频"
@@ -4473,8 +4807,6 @@ class App:
             if created:
                 self.append_log("视频号下载已交给后台服务，可点“查看视频号任务”查看进度")
                 self.root.after(0, self._show_wx_progress_window)
-            else:
-                self.append_log("✗ 未能创建任何视频号下载任务")
         finally:
             self._refresh_wx_status()
             self.set_busy(False)
@@ -4874,28 +5206,20 @@ class App:
 
     def _check_updates_bg(self):
         try:
-            app_asset, app_err = fetch_release_asset()
-            need_app = (not app_err and app_asset and
-                        compare_versions(APP_VERSION, app_asset["version"]))
-            if need_app:
-                self.root.after(0, self._mark_update_available)
-                self.append_log("🔔 检测到 XX Down 新版本：v%s → v%s（“检查更新”即可自动更新）" % (APP_VERSION, app_asset["version"]))
             yt_local = get_local_ytdlp_version()
             deno_local = get_local_deno_version()
-            yt_latest = get_latest_version("yt-dlp/yt-dlp")
-            deno_latest = get_latest_version("denoland/deno")
-            need_yt = compare_versions(yt_local, yt_latest)
-            need_deno = compare_versions(deno_local, deno_latest)
+            need_yt = component_needs_update(yt_local, YTDLP_TARGET)
+            need_deno = component_needs_update(deno_local, DENO_TARGET)
             if need_yt or need_deno:
                 self.root.after(0, self._mark_update_available)
                 parts = []
                 if need_yt:
-                    parts.append("yt-dlp %s→%s" % (yt_local, yt_latest))
+                    parts.append("yt-dlp %s→%s" % (yt_local or "缺失", YTDLP_TARGET))
                 if need_deno:
-                    parts.append("deno %s→%s" % (deno_local, deno_latest))
+                    parts.append("deno %s→%s" % (deno_local or "缺失", DENO_TARGET))
                 self.append_log("🔔 检测到新版本：" + "，".join(parts) + "（“检查更新”按钮已标红，点击即可更新）")
             else:
-                self.append_log("版本检查：yt-dlp %s / deno %s 均为最新" % (yt_local or "?", deno_local or "?"))
+                self.append_log("版本检查：yt-dlp %s / deno %s 均为目标版本" % (YTDLP_TARGET, DENO_TARGET))
         except Exception:
             pass
 
@@ -4904,59 +5228,35 @@ class App:
             self.set_busy(True)
             self.append_log("=" * 50)
             self.append_log("开始检查更新 ...")
-            app_asset, app_err = fetch_release_asset()
-            need_app = (not app_err and app_asset and
-                        compare_versions(APP_VERSION, app_asset["version"]))
+            self.append_log("当前版本：" + component_version_row())
             yt_local = get_local_ytdlp_version()
             deno_local = get_local_deno_version()
-            yt_latest = get_latest_version("yt-dlp/yt-dlp")
-            deno_latest = get_latest_version("denoland/deno")
-            self.append_log("当前：yt-dlp %s / deno %s" % (yt_local or "未知", deno_local or "未知"))
-            self.append_log("最新：yt-dlp %s / deno %s" % (yt_latest or "获取失败", deno_latest or "获取失败"))
-            need_yt = compare_versions(yt_local, yt_latest)
-            need_deno = compare_versions(deno_local, deno_latest)
-            if not need_yt and not need_deno and not need_app:
-                self.append_log("✓ 软件与组件均为最新版本")
+            self.append_log("目标：yt-dlp %s / deno %s（只维护这两个组件，不更新软件本体）" % (YTDLP_TARGET, DENO_TARGET))
+            need_yt = component_needs_update(yt_local, YTDLP_TARGET)
+            need_deno = component_needs_update(deno_local, DENO_TARGET)
+            if not need_yt and not need_deno:
+                self.append_log("✓ yt-dlp 与 deno 均为目标版本")
                 self.root.after(0, self._mark_update_ok)
                 return
-            if need_app and app_asset:
-                self.append_log("正在更新 XX Down 本体 → v%s ..." % app_asset["version"])
-                ok, msg = download_app_setup(app_asset, log=self.append_log)
+            if need_yt:
+                ok, _ = download_ytdlp(log=self.append_log)
                 if not ok:
-                    self.append_log("✗ 软件更新失败：%s" % msg)
-                else:
-                    self.append_log("✓ 下载完成，正在启动静默安装器（程序会自动退出）")
-                    run_app_updater(msg)
-                    self.root.after(500, self._confirm_close_for_update)
-                    return
-            if need_yt and yt_latest:
-                self.append_log("正在更新 yt-dlp → %s ..." % yt_latest)
-                rc = self._run_cmd_log([find_ytdlp(), "-U"])
-                self.append_log("✓ yt-dlp 更新完成" if rc == 0 else "✗ yt-dlp 更新失败（退出码 %s）" % rc)
-            if need_deno and deno_latest:
-                ok, msg = download_deno(deno_latest, log=self.append_log)
+                    self.append_log("✗ yt-dlp 更新失败（详见上方日志）")
+            if need_deno:
+                ok, msg = download_deno(DENO_TARGET, log=self.append_log)
                 if not ok:
                     self.append_log("✗ deno 更新失败：%s" % msg)
             yt2 = get_local_ytdlp_version()
             de2 = get_local_deno_version()
-            if compare_versions(yt2, yt_latest) or compare_versions(de2, deno_latest):
+            if component_needs_update(yt2, YTDLP_TARGET) or component_needs_update(de2, DENO_TARGET):
                 self.root.after(0, self._mark_update_available)
             else:
                 self.root.after(0, self._mark_update_ok)
-                self.append_log("✓ 全部组件已更新到最新")
+                self.append_log("✓ yt-dlp / deno 已更新到目标版本")
         except Exception as e:
             self.append_log("✗ 检查更新出错：%s" % e)
         finally:
             self.set_busy(False)
-
-    def _confirm_close_for_update(self):
-        try:
-            if not messagebox.askyesno("XX Down 更新", "安装程序已启动，需要关闭 XX Down 完成更新。" + chr(10) + chr(10) + "现在关闭吗？", self.root):
-                self.append_log("已暂缓关闭：安装器仍在后台运行，可稍后手动关闭本窗口完成更新")
-                return
-            self.on_close()
-        except Exception as e:
-            self.append_log("关闭程序时出错：%s（可手动关闭后完成安装）" % e)
 
     def _run_cmd_log(self, args):
         try:
@@ -5124,13 +5424,6 @@ class App:
         try:
             self._save_current_settings()
         finally:
-            try:
-                if self._wx_started_by_us:
-                    stop_wxchannels_engine()
-                elif wxchannels_load_proxy_backup():
-                    wxchannels_restore_proxy_from_backup()
-            except Exception:
-                pass
             QtWidgets.QApplication.quit()
             try:
                 self.root.window().close()
@@ -5157,4 +5450,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--wx-pac":
+        _wxchannels_serve_pac(int(sys.argv[2]))
+    else:
+        main()

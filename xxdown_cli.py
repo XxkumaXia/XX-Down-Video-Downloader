@@ -294,20 +294,21 @@ def wx_status():
     if not G.wxchannels_engine_installed():
         return {"installed": False, "alive": False,
                 "note": "未安装；download 视频号链接时会自动下载（或先跑 wx install）"}
-    return {"installed": True, "version": G.wxchannels_engine_version(),
-            "alive": G.wxchannels_api_alive(timeout=2)}
+    alive = G.wxchannels_api_alive(timeout=2)
+    return {"installed": True, "version": G.wxchannels_engine_version(), "alive": alive,
+            "page_connected": G.wxchannels_channels_status()[0] if alive else False}
 
 
 def versions():
     yt_local, deno_local = G.get_local_ytdlp_version(), G.get_local_deno_version()
-    yt_latest = G.get_latest_version("yt-dlp/yt-dlp")
-    deno_latest = G.get_latest_version("denoland/deno")
+    yt_latest = G.YTDLP_TARGET
+    deno_latest = G.DENO_TARGET
     return {
         "yt_dlp": {"local": yt_local, "latest": yt_latest,
-                   "update_available": G.compare_versions(yt_local, yt_latest),
+                   "update_available": G.component_needs_update(yt_local, yt_latest),
                    "path": G.find_ytdlp()},
         "deno": {"local": deno_local, "latest": deno_latest,
-                 "update_available": G.compare_versions(deno_local, deno_latest),
+                 "update_available": G.component_needs_update(deno_local, deno_latest),
                  "path": str(G.app_dir() / "deno.exe")},
         "wxchannels_engine": wx_status(),
     }
@@ -654,17 +655,10 @@ def download_one_media(url, s, args, results, kind):
 # --------------------------------------------------------------- 微信视频号
 def prepare_wx(s, args):
     """与 GUI 的 _wx_prepare_service 同逻辑，只是不弹窗"""
-    if not G.wxchannels_engine_installed():
-        if getattr(args, "no_install", False):
-            return False, "视频号引擎未安装（--no-install 时不会自动下载，可先跑 wx install）"
-        ok, msg = G.install_wxchannels_engine(log=log)
-        if not ok:
-            return False, msg
-    if G.wxchannels_api_alive(timeout=2):
-        return True, None
-    return G.start_wxchannels_engine(s["download_dir"],
-                                     keep_system_proxy=(not getattr(args, "no_system_proxy", False)),
-                                     log=log)
+    ok, msg = G.start_wxchannels_engine(
+        s["download_dir"], keep_system_proxy=not getattr(args, "no_system_proxy", False),
+        allow_install=not getattr(args, "no_install", False), log=log)
+    return ok, None if ok else msg
 
 
 def wx_task_paths(task, s):
@@ -717,12 +711,14 @@ def download_wx(urls, s, args, results):
             results.append({"url": u, "kind": "wxchannels", "status": "failed", "error": err})
         return
     for u in urls:
-        hit = dedupe_hit(u, args)
+        # 按链接保存的历史记录没有核实过源文件规格。
+        hit = None if args.wx_match_source else dedupe_hit(u, args)
         if hit:
             results.append(hit)
             continue
         task, terr = G.wxchannels_create_task(u, download_dir=s["download_dir"],
-                                              existing_action=args.existing, log=log)
+                                              existing_action=args.existing, log=log,
+                                              match_source=args.wx_match_source)
         if terr:
             results.append({"url": u, "kind": "wxchannels", "status": "failed", "error": terr})
             continue
@@ -781,9 +777,9 @@ def cmd_doctor(args):
     if not payload["env"]["download_dir_exists"]:
         problems.append("下载目录不存在（download 会自动创建）：%s" % payload["env"]["download_dir"])
     if payload["yt_dlp"]["update_available"]:
-        problems.append("yt-dlp 有新版（跑 update）")
+        problems.append("yt-dlp 与目标版本不一致（跑 update）")
     if payload["deno"]["update_available"]:
-        problems.append("deno 有新版（跑 update）")
+        problems.append("deno 与目标版本不一致（跑 update）")
     if payload["env"]["cookies"].get("cookie_expired"):
         problems.append("cookies.txt 有已过期条目，建议 cookies grab 重新导出")
     payload["problems"] = problems
@@ -978,7 +974,7 @@ def cmd_wx(args):
         emit({"ok": True, "tool": APP_NAME, **st})
     if cmd == "install":
         ok, msg = G.install_wxchannels_engine(log=log)
-        emit({"ok": ok, "tool": APP_NAME, "version": msg, "error": None if ok else msg},
+        emit({"ok": ok, "tool": APP_NAME, "version": msg if ok else None, "error": None if ok else msg},
              EXIT_OK if ok else EXIT_PARTIAL)
     if cmd == "start":
         ok, err = prepare_wx(s, args)
@@ -997,15 +993,12 @@ def cmd_wx(args):
 
 def cmd_update(args):
     v = versions()
-    if not v["yt_dlp"]["local"]:
-        fail("yt-dlp 不可用，无法更新：%s" % v["yt_dlp"]["path"], EXIT_ENV)
     if v["yt_dlp"]["update_available"]:
-        log("正在更新 yt-dlp %s -> %s ..." % (v["yt_dlp"]["local"], v["yt_dlp"]["latest"]))
-        rc, lines, _ = run_process([G.find_ytdlp(), "-U"], timeout=args.timeout)
-        if rc != 0:
-            log("yt-dlp 更新失败：%s" % tail_error(lines))
+        ok, msg = G.download_ytdlp(log=log)
+        if not ok:
+            log("yt-dlp 更新失败：%s" % msg)
     else:
-        log("yt-dlp %s 已是最新" % (v["yt_dlp"]["local"] or "?"))
+        log("yt-dlp %s 已是目标版本" % v["yt_dlp"]["local"])
     if v["deno"]["update_available"]:
         ok, msg = G.download_deno(v["deno"]["latest"], log=log)
         if not ok:
@@ -1061,6 +1054,8 @@ def _build_parser():
     p.add_argument("--no-archive", action="store_true", help="本次不读写下载记录")
     p.add_argument("--existing", choices=G.WXCHANNELS_EXISTING_ACTIONS, default="skip",
                    help="视频号同名文件处理方式")
+    p.add_argument("--wx-match-source", action="store_true",
+                   help="视频号仅下载实测分辨率和字节数均与源文件标注一致的视频")
     p.add_argument("--no-install", action="store_true", help="视频号引擎缺失时不自动下载")
     p.add_argument("--no-system-proxy", action="store_true", help="视频号服务不接管系统代理")
     p.add_argument("--no-wait", action="store_true", help="视频号创建任务后不等待完成")

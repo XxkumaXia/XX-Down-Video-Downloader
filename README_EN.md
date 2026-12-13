@@ -13,8 +13,8 @@ Double-click and go — no environment setup required.
 - **Multi-platform**: Douyin (no login; one default stream when the API is down), Xinpianchang, WeChat Channels, Xiaohongshu, YouTube, Bilibili, X (Twitter), and more
 - **Quality selection**: Best / 8K / 4K / 2K / 1080p / 720p / 480p / 360p / audio only; audio quality 320K ~ 64K
 - **Subtitles & thumbnails**: automatic subtitle download (convertible to .srt), thumbnail download
-- **Full-app auto-update**: checks GitHub Releases, downloads the setup package and installs it silently (GitHub direct -> ghfast.top -> gh-proxy.com)
-- **One-click yt-dlp update**: always use the latest extraction capabilities
+- **App updates** — Download the installer from [GitHub Releases](https://github.com/XxkumaXia/XX-Down-Video-Downloader/releases/latest).
+- **Check Updates** — Verify and restore the bundled versions of yt-dlp and Deno using SHA-256 checksums.
 - **One-click Cookies**: connects directly to a running Chrome/Edge (official autoConnect) to export login state
 - **WeChat Channels**: reuses the open-source engine [ltaoo/wx_channels_download](https://github.com/ltaoo/wx_channels_download), auto-downloaded on first use
 - **System notifications**: Windows notifications on download success / failure (shown as XX Down itself)
@@ -84,11 +84,11 @@ python build\build_exe.py        # assembles XX Down.exe + python\ + .install\ (
 
 ## Release automation
 
-Change APP_VERSION in ytdlp_gui.py and push to main: GitHub Actions builds the Windows installer and creates the matching v<version> tag and Release automatically. The GUI full-app updater checks this same Release for updates.
+Change APP_VERSION in ytdlp_gui.py and push to main: GitHub Actions builds the Windows installer and creates the matching v<version> tag and Release automatically.
 
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" build\installer.iss
-# output: XX Down_安装包_v1.5.exe
+# output: XX Down_安装包_v1.6.2.exe
 ```
 
 ## Agent CLI (xxdown_cli.py)

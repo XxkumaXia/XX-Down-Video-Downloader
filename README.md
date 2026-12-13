@@ -13,8 +13,8 @@
 - **多平台支持**：抖音（免登录；API 被风控时走浏览器拦截，只有一路默认画质）、新片场、微信视频号、小红书、YouTube、B站、X(Twitter) 等
 - **画质选择**：最佳 / 8K / 4K / 2K / 1080p / 720p / 480p / 360p / 仅音频；音频质量 320K ~ 64K
 - **字幕与封面**：自动字幕下载（可转 srt）、封面图下载
-- **整包自动更新**：检测 GitHub Release 新版，自动下载安装包并静默安装（GitHub 直连 → ghfast.top → gh-proxy.com）
-- **一键更新 yt-dlp**：始终使用最新解析能力
+- **软件升级** — 从 [GitHub Releases](https://github.com/XxkumaXia/XX-Down-Video-Downloader/releases/latest) 下载安装包更新主程序。
+- **检查更新** — 将 yt-dlp 和 Deno 恢复到随包指定版本，下载后校验 SHA-256。
 - **Cookies 一键获取**：直连运行中的 Chrome/Edge（官方 autoConnect）导出登录态
 - **微信视频号**：复用开源引擎 [ltaoo/wx_channels_download](https://github.com/ltaoo/wx_channels_download)，首次使用自动下载
 - **系统通知**：下载完成 / 失败时弹出 Windows 通知（以 XX Down 本身身份显示）
@@ -83,11 +83,11 @@ python build\build_exe.py        # 组装 XX Down.exe + python\ + .install\（�
 
 ## 发布自动化
 
-改 ytdlp_gui.py 里的 APP_VERSION 后 push 到 main，GitHub Actions 会自动构建 Windows 安装包，并创建对应的 v<版本号> tag 和 Release。软件本体的整包自动更新也从同一个 Release 检测新版本。
+改 ytdlp_gui.py 里的 APP_VERSION 后 push 到 main，GitHub Actions 会自动构建 Windows 安装包，并创建对应的 v<版本号> tag 和 Release。
 
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" build\installer.iss
-# 产物：XX Down_安装包_v1.5.exe
+# 产物：XX Down_安装包_v1.6.2.exe
 ```
 
 ## Agent 接口（xxdown_cli.py）

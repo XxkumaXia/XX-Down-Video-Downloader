@@ -4,14 +4,14 @@ XX Down — User Manual
 [About]
 This app is built on the open-source project yt-dlp. It bundles yt-dlp and
 ffmpeg into a single GUI program. Double-click "XX Down.exe" to use it —
-no environment setup required. Version v1.5.
+no environment setup required. Version v1.6.2.
 
 [Features]
 2. Video quality: Best / 8K / 4K / 2K / 1080p / 720p / 480p / 360p / audio only
 3. Audio quality: Best / 320K / 256K / 192K / 128K / 64K
 4. Download folder: change the save location freely; the last choice is remembered
-5. Full-app auto-update: Check Updates detects a GitHub Release, downloads the setup package and installs it silently (GitHub direct, then ghfast.top, then gh-proxy.com)
-6. Update yt-dlp: one click to check for and install updates
+5. Download the latest XX Down installer from https://github.com/XxkumaXia/XX-Down-Video-Downloader/releases/latest
+6. Check Updates restores the bundled yt-dlp and Deno versions and verifies their SHA-256 checksums.
 7. Cookies: one-click "Grab Cookies" via a direct connection to a running browser (Chrome/Edge)
 8. WeChat Channels: download WeChat Channels share links, reusing the open-source engine wx_channels_download
 9. Douyin: no cookies, but Chrome/Edge must be running with Remote debugging enabled (the same autoConnect used by Grab Cookies). Paste any Douyin link and click "Start Download": the old no-browser API path is gone (Douyin added signature checks, HTTP 403), so the app automatically falls back to browser interception. You get the title and one default stream (no full quality list); the selected quality is ignored in that mode
@@ -32,9 +32,7 @@ project ltaoo/wx_channels_download (the engine is auto-downloaded on first use).
 Steps:
 1. In the "WeChat Channels" panel, click "Install/Update engine" and wait for
    the download to finish (first time only).
-2. Click "Start service". On first start it installs a root certificate and
-   takes over the system proxy; if a system authorization prompt (UAC) appears,
-   choose "Yes".
+2. Click "Start service". The engine may request permission to install its root certificate on first use.
 3. Open WeChat for PC, go to "Channels", [double-click a channel to pop it out
    into a separate window], then play any video in that separate window.
    (Important: playing inside the main WeChat window cannot be intercepted —
@@ -45,15 +43,14 @@ Steps:
    into the "Video link" box and click "Start Download"; the channel service
    downloads it in the background. Click "View channel tasks" to check progress.
 
-About the system proxy (important):
-- The channel service must take over the system proxy to intercept channel
-  pages (proxy address 127.0.0.1:2023).
-- Before starting the service, this app backs up your original proxy settings;
-  when you stop the service or exit the app, the proxy is restored exactly.
-- If the app crashes (e.g. force-killed) and leaves the proxy behind, breaking
-  browser internet access, the next launch detects and restores it automatically.
-- While the proxy is taken over, other network apps are routed through the
-  channel service; click "Stop service" when you are done.
+Proxy and video quality
+- Automatic routing uses a temporary Windows PAC script. It sends channels.weixin.qq.com
+  and res.wx.qq.com to 127.0.0.1:2023. Other sites use the original proxy and its bypass list.
+- Keep the original proxy running. Click "Stop service" to remove the temporary script.
+  If you already use a PAC script, disable automatic routing and add the two domains to your script.
+- Enable source matching in Download settings or pass --wx-match-source to the CLI to require
+  both the listed resolution and byte count. If no stream matches, the download stops.
+  Matching metadata alone cannot prove the file is identical to the upload.
 
 FAQ:
 - Since WeChat 4.1.x, channels are embedded in the main window by default; you
