@@ -14,6 +14,8 @@ DefaultDirName={localappdata}\Programs\XX Down
 DefaultGroupName=XX Down
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+Uninstallable=not IsPortableUpdate
+SetupMutex=XXDownSetup-FC4E8B63-0190-4C5D-8B2D-0652FCD5FF40
 OutputDir=..
 OutputBaseFilename=XX Down_安装包_v{#MyAppVersion}
 SetupIconFile=xlogo4.ico
@@ -35,9 +37,51 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Source: "..\.install\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Check: not IsPortableUpdate
+Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"; Check: not IsPortableUpdate
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Check: not IsPortableUpdate
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "运行 {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent; Check: IsAppUpdate
+
+[Code]
+function IsPortableUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:XXDownPortable|0}') = '1';
+end;
+
+function IsAppUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:XXDownWaitPid|}') <> '';
+end;
+
+function OpenProcess(Access: LongWord; Inherit: Boolean; Pid: LongWord): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Timeout: LongWord): LongWord;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Process: THandle;
+  Pid: Integer;
+begin
+  Result := '';
+  if not IsAppUpdate then Exit;
+  Pid := StrToInt(ExpandConstant('{param:XXDownWaitPid}'));
+  { 启动器会等待 GUI 退出。等待它释放安装目录中的程序和运行库。 }
+  Process := OpenProcess($00100000, False, Pid);
+  if Process = 0 then begin
+    if DLLGetLastError <> 87 then
+      Result := '无法确认 XX Down 已关闭，请退出后重试。';
+    Exit;
+  end;
+  try
+    if WaitForSingleObject(Process, 60000) <> 0 then
+      Result := 'XX Down 仍在运行，请关闭后重试。';
+  finally
+    CloseHandle(Process);
+  end;
+end;

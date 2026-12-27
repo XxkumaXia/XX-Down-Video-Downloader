@@ -13,8 +13,8 @@ Double-click and go — no environment setup required.
 - **Multi-platform**: Douyin (no login; one default stream when the API is down), Xinpianchang, WeChat Channels, Xiaohongshu, YouTube, Bilibili, X (Twitter), and more
 - **Quality selection**: Best / 8K / 4K / 2K / 1080p / 720p / 480p / 360p / audio only; audio quality 320K ~ 64K
 - **Subtitles & thumbnails**: automatic subtitle download (convertible to .srt), thumbnail download
-- **App updates** — Download the installer from [GitHub Releases](https://github.com/XxkumaXia/XX-Down-Video-Downloader/releases/latest).
-- **Check Updates** — Verify and restore the bundled versions of yt-dlp and Deno using SHA-256 checksums.
+- **Automatic updates** — XX Down checks GitHub Releases at startup. Confirm an update to download and verify the installer, install in place and restart. Users of the original v1.6.2 and v1.6.3 builds can install the [auto-update repair build](https://github.com/XxkumaXia/XX-Down-Video-Downloader/releases/tag/v1.6.3) once to enable this feature.
+- **Component updates** — When the app is up to date, Check Updates restores the bundled versions of yt-dlp and Deno.
 - **One-click Cookies**: connects directly to a running Chrome/Edge (official autoConnect) to export login state
 - **WeChat Channels**: reuses the open-source engine [ltaoo/wx_channels_download](https://github.com/ltaoo/wx_channels_download), auto-downloaded on first use
 - **System notifications**: Windows notifications on download success / failure (shown as XX Down itself)

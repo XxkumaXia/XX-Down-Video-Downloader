@@ -13,8 +13,8 @@
 - **多平台支持**：抖音（免登录；API 被风控时走浏览器拦截，只有一路默认画质）、新片场、微信视频号、小红书、YouTube、B站、X(Twitter) 等
 - **画质选择**：最佳 / 8K / 4K / 2K / 1080p / 720p / 480p / 360p / 仅音频；音频质量 320K ~ 64K
 - **字幕与封面**：自动字幕下载（可转 srt）、封面图下载
-- **软件升级** — 从 [GitHub Releases](https://github.com/XxkumaXia/XX-Down-Video-Downloader/releases/latest) 下载安装包更新主程序。
-- **检查更新** — 将 yt-dlp 和 Deno 恢复到随包指定版本，下载后校验 SHA-256。
+- **自动更新** — 启动时检查 GitHub 正式版，点击“更新至…”并确认后自动下载、校验 SHA-256、原位安装并重启。使用原版 v1.6.2 或 v1.6.3 时，请先手动安装一次[自动更新修复版](https://github.com/XxkumaXia/XX-Down-Video-Downloader/releases/tag/v1.6.3)。
+- **组件维护** — 主程序已是最新版时，点击“检查更新”可将 yt-dlp 和 Deno 恢复到随包指定版本。
 - **Cookies 一键获取**：直连运行中的 Chrome/Edge（官方 autoConnect）导出登录态
 - **微信视频号**：复用开源引擎 [ltaoo/wx_channels_download](https://github.com/ltaoo/wx_channels_download)，首次使用自动下载
 - **系统通知**：下载完成 / 失败时弹出 Windows 通知（以 XX Down 本身身份显示）

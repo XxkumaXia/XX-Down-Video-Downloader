@@ -10,8 +10,8 @@ no environment setup required. Version v1.6.3.
 2. Video quality: Best / 8K / 4K / 2K / 1080p / 720p / 480p / 360p / audio only
 3. Audio quality: Best / 320K / 256K / 192K / 128K / 64K
 4. Download folder: change the save location freely; the last choice is remembered
-5. Download the latest XX Down installer from https://github.com/XxkumaXia/XX-Down-Video-Downloader/releases/latest
-6. Check Updates restores the bundled yt-dlp and Deno versions and verifies their SHA-256 checksums.
+5. XX Down checks for new releases at startup. Confirm an update to download and verify the installer, install in place and restart.
+6. When the app is up to date, Check Updates restores the bundled versions of yt-dlp and Deno.
 7. Cookies: one-click "Grab Cookies" via a direct connection to a running browser (Chrome/Edge)
 8. WeChat Channels: download WeChat Channels share links, reusing the open-source engine wx_channels_download
 9. Douyin: no cookies, but Chrome/Edge must be running with Remote debugging enabled (the same autoConnect used by Grab Cookies). Paste any Douyin link and click "Start Download": the old no-browser API path is gone (Douyin added signature checks, HTTP 403), so the app automatically falls back to browser interception. You get the title and one default stream (no full quality list); the selected quality is ignored in that mode

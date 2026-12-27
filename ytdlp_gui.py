@@ -24,8 +24,7 @@ from pathlib import Path
 
 APP_TITLE = "XX Down"
 APP_VERSION = "1.6.3"  # 单一版本源：installer.iss / build_exe.py / CI 都从这里读
-# 检查更新只维护这两个随包组件，并且只更新到这两个固定版本（与 CI 打包版本一致），
-# 不检查、也不会改动软件本体。
+# 主程序从 GitHub Releases 更新，组件按安装包指定的版本维护。
 YTDLP_TARGET = "2026.12.12"
 DENO_TARGET = "2.9.8"
 # 组件官方发布物的 SHA256（取自 GitHub release asset digest），下载后先校验再替换本地文件；
@@ -1294,21 +1293,16 @@ ABE_HINTS = [
 ]
 
 
-def fetch_json(url, timeout=15):
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 yt-dlp-gui"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode())
-    except Exception:
-        return None
-
-
-def get_latest_version(repo):
-    """从 GitHub 获取最新版本号（去掉 v 前缀）"""
-    d = fetch_json("https://api.github.com/repos/%s/releases/latest" % repo)
-    if d and d.get("tag_name"):
-        return d["tag_name"].lstrip("v")
-    return None
+def latest_app_version():
+    """从 GitHub 最新正式版的跳转地址读取版本，避免消耗匿名 API 配额。"""
+    req = urllib.request.Request(REPO_URL + "/releases/latest", method="HEAD",
+                                 headers={"User-Agent": "XX-Down/" + APP_VERSION})
+    with urllib.request.urlopen(req, timeout=12) as response:
+        release_url = response.geturl()
+    match = re.fullmatch(re.escape(REPO_URL) + r"/releases/tag/v([0-9]+(?:\.[0-9]+){1,3})", release_url)
+    if not match:
+        raise ValueError("GitHub 返回的发布地址缺少有效的正式版本号")
+    return match.group(1)
 
 
 def _norm_version(v):
@@ -1322,7 +1316,8 @@ def component_needs_update(local, target):
     return _norm_version(local) != _norm_version(target)
 
 
-def _download_file(url, dest, expect_sha256=None, log=None, tag="", open_url=urllib.request.urlopen):
+def _download_file(url, dest, expect_sha256=None, log=None, tag="", open_url=urllib.request.urlopen,
+                   *, progress=None, cancel=None):
     """流式下载并边下边算 SHA256；校验不过直接报错，绝不落盘使用"""
     def _log(msg):
         if log:
@@ -1338,20 +1333,28 @@ def _download_file(url, dest, expect_sha256=None, log=None, tag="", open_url=url
         with open_url(req, timeout=180) as r:
             total = int(r.headers.get("Content-Length") or 0)
             done = 0
+            last_percent = -1
             with open(tmp, "wb") as f:
                 while True:
+                    if cancel is not None and cancel.is_set():
+                        raise InterruptedError("已取消下载")
                     chunk = r.read(65536)
                     if not chunk:
                         break
                     f.write(chunk)
                     h.update(chunk)
                     done += len(chunk)
+                    if total and progress:
+                        percent = min(100, done * 100 // total)
+                        if percent != last_percent:
+                            progress(percent)
+                            last_percent = percent
                     if total and log and done % (4 * 1024 * 1024) < 65536:
                         _log("下载%s中 ... %d%%" % (tag, done * 100 // total))
         digest = h.hexdigest()
         if expect_sha256 and digest != expect_sha256.lower():
             raise RuntimeError("%s 下载校验失败（SHA256 不匹配），已放弃替换" % (tag.strip() or "组件"))
-        shutil.move(str(tmp), str(dest))
+        tmp.replace(dest)
         return True, digest
     except Exception as e:
         try:
@@ -1359,6 +1362,62 @@ def _download_file(url, dest, expect_sha256=None, log=None, tag="", open_url=url
         except Exception:
             pass
         return False, str(e)
+
+
+def app_update_available(version):
+    parse = QtCore.QVersionNumber.fromString
+    return parse(version).normalized() > parse(APP_VERSION).normalized()
+
+
+def app_setup_asset(version):
+    """只接受这个正式版下匹配 Windows x64 安装包的 SHA-256 清单。"""
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version):
+        raise ValueError("XX Down 正式版本号无效")
+    base = f"{REPO_URL}/releases/download/v{version}/"
+    req = urllib.request.Request(base + "update-win-x64.sha256", headers={"User-Agent": "XX-Down/" + APP_VERSION})
+    with urllib.request.urlopen(req, timeout=20) as response:
+        manifest = response.read(1025)
+        if len(manifest) > 1024 or not response.geturl().startswith("https://"):
+            raise ValueError("XX Down 更新清单来源或长度异常")
+    expected = rf"XX-Down-v{re.escape(version)}(?:-autoupdate)?-setup-win-x64\.exe"
+    match = re.fullmatch(rf"([a-fA-F0-9]{{64}}) +({expected})", manifest.decode("ascii").strip())
+    if not match:
+        raise ValueError(f"XX Down v{version} 安装包名称或 SHA-256 校验值无效")
+    return base + match.group(2), match.group(1).lower()
+
+
+def run_app_updater(version, log, progress, cancel):
+    """下载后由 Inno Setup 等待当前进程退出，再原位升级并重新打开应用。"""
+    if not app_update_available(version):
+        raise ValueError("只能升级到更高版本")
+    cache = Path(QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.CacheLocation)) / "updates"
+    cache.mkdir(parents=True, exist_ok=True)
+    lock = QtCore.QLockFile(str(cache / "setup.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        raise RuntimeError("另一个 XX Down 实例正在更新")
+    try:
+        url, digest = app_setup_asset(version)
+        if cancel.is_set():
+            raise InterruptedError("已取消更新")
+        setup = cache / "XX-Down-setup.exe"
+        ok, result = _download_file(url, setup, digest, log=log, tag=" XX Down 安装包",
+                                    open_url=urllib.request.urlopen, progress=progress, cancel=cancel)
+        if cancel.is_set():
+            raise InterruptedError("已取消更新")
+        if not ok:
+            raise RuntimeError(result)
+        log("✓ 安装包 SHA-256 校验通过，正在启动安装程序")
+        wait_pid = os.getppid() if _parent_is_launcher() else os.getpid()
+        args = [str(setup), "/SP-", "/SILENT", "/NORESTART", "/NOCLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS",
+                f"/DIR={app_dir()}", f"/XXDownWaitPid={wait_pid}", f"/LOG={cache / 'install.log'}"]
+        if not any(app_dir().glob("unins[0-9][0-9][0-9].exe")):
+            args.append("/XXDownPortable=1")
+        if cancel.is_set():
+            raise InterruptedError("已取消更新")
+        return subprocess.Popen(args, cwd=str(cache), close_fds=True)
+    finally:
+        lock.unlock()
 
 
 def download_ytdlp(log=None):
@@ -1411,7 +1470,7 @@ def component_version_row():
 
 def pinned_component_row():
     """一行展示检查更新所维护的固定组件版本"""
-    return "检查更新维护：yt-dlp %s · deno %s" % (YTDLP_TARGET, DENO_TARGET)
+    return "随包组件版本：yt-dlp %s · deno %s" % (YTDLP_TARGET, DENO_TARGET)
 
 
 def download_deno(version, log=None):
@@ -3416,6 +3475,7 @@ class App:
         self.proc = None
         self.cancel_requested = False
         self.busy = False
+        self._checking_updates = False
         self._tail = []
         self._wx_started_by_us = False
         self._wx_closing = threading.Event()
@@ -3434,7 +3494,10 @@ class App:
         self.root.after(600, self._maybe_show_welcome)
         self.root.after(800, self._wx_recover_proxy)
         self.root.after(1200, self._refresh_wx_status)
-        self.root.after(2000, self._auto_check_updates)
+        self._startup_update_timer = QtCore.QTimer(root)
+        self._startup_update_timer.setSingleShot(True)
+        self._startup_update_timer.timeout.connect(self._start_update_check)
+        self._startup_update_timer.start(2000)
 
     # ---------------- 窗口 ----------------
     def _init_window(self):
@@ -3645,6 +3708,11 @@ class App:
         self.status_var.w.setStyleSheet("color:%s;font-size:12px;" % MUTED)
         row.addWidget(self.status_var.w)
         row.addStretch(1)
+        self.app_update_label = QtWidgets.QLabel()
+        self.app_update_label.setTextFormat(QtCore.Qt.RichText)
+        self.app_update_label.setOpenExternalLinks(True)
+        self.app_update_label.setStyleSheet("font-size:13px;color:%s;" % MUTED)
+        row.addWidget(self.app_update_label)
         wrap = QtWidgets.QWidget()
         wrap.setLayout(row)
         self.status_row = wrap
@@ -3658,6 +3726,7 @@ class App:
         row.setSpacing(10)
         self.btn_update = TkishButton("检查更新", "ghost", "refresh")
         self.btn_update.setMinimumWidth(126)
+        self.btn_update.setToolTip("检查 XX Down 正式版，确认后自动下载安装。主程序已是最新版时检查随包组件。")
         self.btn_test = RoundedButton("测试链接", "ghost", "link")
         self.btn_download = RoundedButton("开始下载", "primary", "play")
         self.btn_download.setMinimumWidth(140)
@@ -4172,7 +4241,7 @@ class App:
         info = Card(radius=18, spacing=10)
         info.add(SectionTitle("说明", "info", "核心能力与注意事项"))
         body = QtWidgets.QLabel(
-            "· 当前版本：XX Down v%s（检查更新只维护 yt-dlp / deno，不会改动软件本体）<br>" % APP_VERSION +
+            "· 启动时自动检查 XX Down 正式版。点击更新并确认后，程序会自动下载、校验、安装并重新启动。<br>"
             "· 下载引擎：<a href=\"https://github.com/yt-dlp/yt-dlp\">yt-dlp</a>（可一键更新）<br>"
             "· 音视频合并 / 转换：<a href=\"https://ffmpeg.org\">ffmpeg</a><br>"
             "· 视频号能力：复用开源项目 "
@@ -5199,64 +5268,117 @@ class App:
 
     def on_update(self):
         self._save_current_settings()
-        threading.Thread(target=self._update_flow, daemon=True).start()
+        self._start_update_check(manual=True)
 
-    def _auto_check_updates(self):
-        threading.Thread(target=self._check_updates_bg, daemon=True).start()
-
-    def _check_updates_bg(self):
-        try:
-            yt_local = get_local_ytdlp_version()
-            deno_local = get_local_deno_version()
-            need_yt = component_needs_update(yt_local, YTDLP_TARGET)
-            need_deno = component_needs_update(deno_local, DENO_TARGET)
-            if need_yt or need_deno:
-                self.root.after(0, self._mark_update_available)
-                parts = []
-                if need_yt:
-                    parts.append("yt-dlp %s→%s" % (yt_local or "缺失", YTDLP_TARGET))
-                if need_deno:
-                    parts.append("deno %s→%s" % (deno_local or "缺失", DENO_TARGET))
-                self.append_log("🔔 检测到新版本：" + "，".join(parts) + "（“检查更新”按钮已标红，点击即可更新）")
-            else:
-                self.append_log("版本检查：yt-dlp %s / deno %s 均为目标版本" % (YTDLP_TARGET, DENO_TARGET))
-        except Exception:
-            pass
-
-    def _update_flow(self):
-        try:
-            self.set_busy(True)
-            self.append_log("=" * 50)
+    def _start_update_check(self, manual=False):
+        if self._checking_updates or (manual and self.busy):
+            return
+        self._startup_update_timer.stop()
+        self._checking_updates = True
+        self.btn_update.setEnabled(False)
+        self.app_update_label.setText("正在检查 XX Down 版本…")
+        if manual:
+            self._set_busy_ui(True)
+            self.btn_stop.setEnabled(False)
             self.append_log("开始检查更新 ...")
-            self.append_log("当前版本：" + component_version_row())
-            yt_local = get_local_ytdlp_version()
-            deno_local = get_local_deno_version()
-            self.append_log("目标：yt-dlp %s / deno %s（只维护这两个组件，不更新软件本体）" % (YTDLP_TARGET, DENO_TARGET))
-            need_yt = component_needs_update(yt_local, YTDLP_TARGET)
-            need_deno = component_needs_update(deno_local, DENO_TARGET)
-            if not need_yt and not need_deno:
-                self.append_log("✓ yt-dlp 与 deno 均为目标版本")
-                self.root.after(0, self._mark_update_ok)
+        threading.Thread(target=self._check_updates_bg, args=(manual,), daemon=True).start()
+
+    def _finish_update_check(self, manual):
+        self._checking_updates = False
+        if manual:
+            self._set_busy_ui(False)
+        else:
+            self.btn_update.setEnabled(not self.busy)
+
+    def _check_updates_bg(self, manual):
+        try:
+            latest = latest_app_version()
+            if app_update_available(latest):
+                self.root.after(0, self._offer_app_update, latest, manual)
                 return
-            if need_yt:
-                ok, _ = download_ytdlp(log=self.append_log)
-                if not ok:
-                    self.append_log("✗ yt-dlp 更新失败（详见上方日志）")
-            if need_deno:
-                ok, msg = download_deno(DENO_TARGET, log=self.append_log)
-                if not ok:
-                    self.append_log("✗ deno 更新失败：%s" % msg)
-            yt2 = get_local_ytdlp_version()
-            de2 = get_local_deno_version()
-            if component_needs_update(yt2, YTDLP_TARGET) or component_needs_update(de2, DENO_TARGET):
-                self.root.after(0, self._mark_update_available)
-            else:
-                self.root.after(0, self._mark_update_ok)
-                self.append_log("✓ yt-dlp / deno 已更新到目标版本")
-        except Exception as e:
-            self.append_log("✗ 检查更新出错：%s" % e)
+            text = f"XX Down v{APP_VERSION} 已是最新版本" if manual else ""
+            self.append_log(f"XX Down 当前版本 v{APP_VERSION}，GitHub 正式版 v{latest}")
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            self.append_log("✗ XX Down 正式版查询失败：%s" % exc)
+            self.root.after(0, self.app_update_label.setText, "XX Down 版本检查失败，请重试")
+            self.root.after(0, self._finish_update_check, manual)
+            return
+        self.root.after(0, self.app_update_label.setText, text)
+        try:
+            self._check_components(manual)
+        except Exception as exc:
+            self.append_log("✗ 检查组件出错：%s" % exc)
         finally:
-            self.set_busy(False)
+            self.root.after(0, self._finish_update_check, manual)
+
+    def _offer_app_update(self, latest, manual):
+        url = f"{REPO_URL}/releases/tag/v{latest}"
+        self.app_update_label.setText(
+            f'<a style="color:{ACCENT};font-weight:600" href="{url}">XX Down v{latest} 更新说明</a>')
+        self.btn_update.configure(text=f"更新至 v{latest}", bg=ACCENT, activebackground=ACCENT_HOVER)
+        self.append_log(f"发现 XX Down 新版本 v{APP_VERSION} → v{latest}，点击更新即可安装。")
+        if not manual or not messagebox.askyesno(
+                "更新 XX Down", f"从 v{APP_VERSION} 升级到 v{latest}？\n\n"
+                f"安装位置为 {app_dir()}。下载和校验完成后，XX Down 将自动退出、安装并重新启动。", self.root):
+            self._finish_update_check(manual)
+            return
+
+        cancel = threading.Event()
+        dialog = QtWidgets.QProgressDialog(f"正在下载 XX Down v{latest}…", "取消", 0, 100, self.root)
+        dialog.setWindowTitle("更新 XX Down")
+        dialog.setWindowModality(QtCore.Qt.WindowModal)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setMinimumWidth(360)
+        dialog.canceled.connect(cancel.set)
+        dialog.setValue(0)
+        dialog.show()
+
+        def work():
+            try:
+                run_app_updater(latest, self.append_log,
+                                lambda percent: self.root.after(0, dialog.setValue, percent), cancel)
+            except Exception as exc:
+                self.root.after(0, self._app_update_failed, dialog, str(exc), cancel.is_set())
+            else:
+                self.root.after(0, self.on_close)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _app_update_failed(self, dialog, error, canceled):
+        dialog.close()
+        dialog.deleteLater()
+        self._finish_update_check(True)
+        if canceled:
+            self.append_log("已取消更新 XX Down")
+            return
+        self.append_log(f"✗ XX Down 更新失败：{error}")
+        messagebox.showerror("XX Down 更新失败", error, self.root)
+
+    def _check_components(self, manual):
+        _, yt_local, deno_local = component_versions()
+        need_yt = component_needs_update(yt_local, YTDLP_TARGET)
+        need_deno = component_needs_update(deno_local, DENO_TARGET)
+        if not need_yt and not need_deno:
+            self.append_log(f"✓ yt-dlp {yt_local} / Deno {deno_local} 均为目标版本")
+            self.root.after(0, self._mark_update_ok)
+            return
+        self.root.after(0, self._mark_update_available)
+        if not manual:
+            self.append_log("组件版本与安装包不一致，点击“检查更新”可恢复。" + pinned_component_row())
+            return
+        if need_yt:
+            ok, msg = download_ytdlp(log=self.append_log)
+            if not ok:
+                self.append_log("✗ yt-dlp 更新失败：%s" % msg)
+        if need_deno:
+            ok, msg = download_deno(DENO_TARGET, log=self.append_log)
+            if not ok:
+                self.append_log("✗ deno 更新失败：%s" % msg)
+        _, yt_local, deno_local = component_versions()
+        if not component_needs_update(yt_local, YTDLP_TARGET) and not component_needs_update(deno_local, DENO_TARGET):
+            self.root.after(0, self._mark_update_ok)
+            self.append_log("✓ yt-dlp / Deno 已更新到目标版本")
 
     def _run_cmd_log(self, args):
         try:
@@ -5378,7 +5500,7 @@ class App:
         self.busy = busy
         self.btn_download.setEnabled(not busy)
         self.btn_test.setEnabled(not busy)
-        self.btn_update.setEnabled(not busy)
+        self.btn_update.setEnabled(not busy and not self._checking_updates)
         self.btn_stop.setEnabled(busy)
         self.status_var.set("正在运行 ..." if busy else "就绪")
         self.status_dot.setStyleSheet(

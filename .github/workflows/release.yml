@@ -66,6 +66,10 @@ jobs:
         shell: pwsh
         run: python build\build_exe.py
 
+      - name: Test bundled app updater
+        shell: pwsh
+        run: .\.install\python\python.exe -B -X utf8 build\test_app_update.py
+
       - name: Build installer
         shell: pwsh
         run: |
@@ -86,6 +90,7 @@ jobs:
           $dst = "XX-Down-v$ver-setup-win-x64.exe"
           Move-Item $src $dst -Force
           Get-FileHash $dst -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $dst" } | Set-Content sha256sums.txt -Encoding ascii
+          Copy-Item sha256sums.txt update-win-x64.sha256
 
       - name: Decide whether to publish
         id: gate
@@ -103,6 +108,18 @@ jobs:
           "version=$ver" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
+      - name: Save tested installer for existing release
+        if: github.ref == 'refs/heads/main' && steps.gate.outputs.publish == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: XX-Down-${{ steps.gate.outputs.tag }}-win-x64
+          path: |
+            XX-Down-v*-setup-win-x64.exe
+            update-win-x64.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
       - name: Release
         uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/main' && steps.gate.outputs.publish == 'true'
@@ -112,5 +129,7 @@ jobs:
           files: |
             XX-Down-v*-setup-win-x64.exe
             sha256sums.txt
+            update-win-x64.sha256
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
