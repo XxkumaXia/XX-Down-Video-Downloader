@@ -87,7 +87,7 @@ python build\build_exe.py        # 组装 XX Down.exe + python\ + .install\（�
 
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" build\installer.iss
-# 产物：XX Down_安装包_v1.6.2.exe
+# 产物：XX Down_安装包_v1.6.3.exe
 ```
 
 ## Agent 接口（xxdown_cli.py）

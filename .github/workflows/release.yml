@@ -51,7 +51,7 @@ jobs:
           }
 
           # yt-dlp / deno / ffmpeg
-          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/download/2026.10.26/yt-dlp.exe -OutFile "$v\bin\yt-dlp.exe"
+          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe -OutFile "$v\bin\yt-dlp.exe"
           Invoke-WebRequest https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-pc-windows-msvc.zip -OutFile "$v\deno.zip"
           Expand-Archive "$v\deno.zip" -DestinationPath "$v\bin" -Force
           Remove-Item "$v\deno.zip"

@@ -23,14 +23,14 @@ from pathlib import Path
 
 
 APP_TITLE = "XX Down"
-APP_VERSION = "1.6.2"  # 单一版本源：installer.iss / build_exe.py / CI 都从这里读
+APP_VERSION = "1.6.3"  # 单一版本源：installer.iss / build_exe.py / CI 都从这里读
 # 检查更新只维护这两个随包组件，并且只更新到这两个固定版本（与 CI 打包版本一致），
 # 不检查、也不会改动软件本体。
-YTDLP_TARGET = "2026.10.26"
+YTDLP_TARGET = "2026.12.12"
 DENO_TARGET = "2.9.8"
 # 组件官方发布物的 SHA256（取自 GitHub release asset digest），下载后先校验再替换本地文件；
 # DENO 校验的是整个 zip 包。
-YTDLP_SHA256 = "f5389d3698ecde4ef06f4e6b1ce0294fe9ac1396228c8990b8d3416d6d177a7d"
+YTDLP_SHA256 = "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6"
 DENO_SHA256 = "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf"
 REPO_URL = "https://github.com/XxkumaXia/XX-Down-Video-Downloader"
 FONT_UI = ("Microsoft YaHei UI", 10)

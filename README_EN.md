@@ -88,7 +88,7 @@ Change APP_VERSION in ytdlp_gui.py and push to main: GitHub Actions builds the W
 
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" build\installer.iss
-# output: XX Down_安装包_v1.6.2.exe
+# output: XX Down_安装包_v1.6.3.exe
 ```
 
 ## Agent CLI (xxdown_cli.py)

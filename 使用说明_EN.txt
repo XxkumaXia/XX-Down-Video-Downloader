@@ -4,7 +4,7 @@ XX Down — User Manual
 [About]
 This app is built on the open-source project yt-dlp. It bundles yt-dlp and
 ffmpeg into a single GUI program. Double-click "XX Down.exe" to use it —
-no environment setup required. Version v1.6.2.
+no environment setup required. Version v1.6.3.
 
 [Features]
 2. Video quality: Best / 8K / 4K / 2K / 1080p / 720p / 480p / 360p / audio only
